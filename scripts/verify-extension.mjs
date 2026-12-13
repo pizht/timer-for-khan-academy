@@ -211,6 +211,17 @@ async function pinLanguage(locale = 'zh-CN') {
   let popup = null;
   try {
     popup = await openTarget(`chrome-extension://${id}/popup.html`);
+    // The target exists before the popup page has loaded, and until it has,
+    // `chrome.storage` is not there: writing at once failed at random (seen
+    // twice in ~10 runs, once with this browser alone on the machine). Every
+    // other popup use in this script waits for the page; this one now does too.
+    for (let i = 0; i < 50; i += 1) {
+      const ready = await popup
+        .evaluate(`typeof chrome !== 'undefined' && !!chrome.storage && document.readyState === 'complete'`)
+        .catch(() => false);
+      if (ready) break;
+      await sleep(100);
+    }
     const written = await popup.evaluate(
       `new Promise((resolve) => {
          if (typeof chrome === 'undefined' || !chrome.storage) { resolve(false); return; }
