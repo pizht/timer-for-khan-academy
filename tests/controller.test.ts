@@ -1589,6 +1589,7 @@ describe('timing across a reload, a practice switch and a fast Next', () => {
 
     // Reload, onto the same question.
     leaveThePage();
+    const frozenAt = savedSession(data, EXERCISE_A)['accumulatedMs'] as number;
     controller.dispose();
     controller = null;
     setPage(exerciseDom({ index: 0, total: 4 }));
@@ -1600,7 +1601,13 @@ describe('timing across a reload, a practice switch and a fast Next', () => {
     // frozen value instead of staying paused until the learner notices.
     expect(diagnostics()).toMatchObject({ enginePhase: 'running', autoPausedForIdentity: false });
     expect(panelVisible()).toBe(true);
-    expect(displayedMs()).toBeGreaterThanOrEqual(5000);
+    // Carried on from the frozen value: not restarted from zero, and neither the
+    // 2 s off screen nor the reload itself added on top (the display counts
+    // whole seconds, and the question needs a reading before it resumes).
+    expect(frozenAt).toBeGreaterThanOrEqual(2500);
+    expect(frozenAt).toBeLessThanOrEqual(3500);
+    expect(displayedMs()).toBeGreaterThanOrEqual(frozenAt + 3000 - 1000);
+    expect(displayedMs()).toBeLessThanOrEqual(frozenAt + 3000);
   });
 
   it('a question the LEARNER paused stays paused across a reload', async () => {
@@ -1622,6 +1629,23 @@ describe('timing across a reload, a practice switch and a fast Next', () => {
     await controller.init();
     await advance(3000);
     expect(diagnostics()).toMatchObject({ enginePhase: 'paused' });
+  });
+
+  it('hides the panel on the very next render after the address moves to another practice', async () => {
+    installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    // Right after a watcher poll (every 700 ms from the start), so the next
+    // render tick (every 250 ms) comes BEFORE the next reading of the page.
+    await advance(4900 + 10);
+    expect(panelVisible()).toBe(true);
+
+    // An SPA route change that touches nothing the watcher observes.
+    window.history.pushState({}, '', EXERCISE_B);
+    await advance(260);
+    expect(panelVisible()).toBe(false);
   });
 
   it("never shows practice A's clock on practice B, even when both are on question 1 of 4", async () => {

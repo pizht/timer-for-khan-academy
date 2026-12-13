@@ -191,6 +191,20 @@ describe('flow - the question leaving the screen', () => {
     expect(theirs.state.learnerPaused).toBe(true);
   });
 
+  it("a learner's pause restored while the question was off screen is not resumed when it comes back", () => {
+    // Storage is read when the question starts; meanwhile it leaves the screen
+    // (the flow decides a freeze), and the session turns out to be paused by
+    // the learner.
+    const { effects, state } = run([
+      page(question(1)),
+      page(screen('other')),
+      restored(1, { paused: 'learner' }),
+      page(question(1)),
+    ]);
+    expect(types(effects)).toEqual(['begin', 'freeze']);
+    expect(state.learnerPaused).toBe(true);
+  });
+
   it('a session restored for a question the page has already left is ignored', () => {
     // Storage was read for question 1; by the time it arrives, question 2 is up.
     const { state, effects } = run([
@@ -346,6 +360,8 @@ describe('flow - properties', () => {
           if (restoresLive && input.type === 'restored') {
             if (input.finished) tracker = { ...tracker, completed: true };
             if (input.paused === 'frozen') tracker = { ...tracker, frozen: true };
+            // The clock is the learner's pause: nothing of ours left to undo.
+            if (input.paused === 'learner') tracker = { ...tracker, frozen: false };
           }
           if (state.summary && effects.length > 0) {
             expect(effects[0]?.type, 'anything but leaving while the summary is up').toBe('leave-summary');

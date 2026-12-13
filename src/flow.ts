@@ -177,7 +177,13 @@ export function step(state: FlowState, input: FlowInput): FlowStep {
       }
       const done = question.done || input.finished;
       if (input.paused === 'learner') {
-        return { state: { ...state, learnerPaused: true, question: { ...question, done } }, effects: [] };
+        // The learner's pause is theirs to end. A freeze the flow decided while
+        // the session was being read (the question left the screen meanwhile)
+        // must not turn into a resume when the question comes back.
+        return {
+          state: { ...state, learnerPaused: true, question: { ...question, done, frozen: false } },
+          effects: [],
+        };
       }
       if (input.paused === 'frozen') {
         // Our own freeze from before the reload: the question is back on screen

@@ -169,7 +169,7 @@ with the `verify:*` commands.
 
 | Layer | Command | Current size | Coverage |
 |---|---|---|---|
-| Unit tests | `pnpm run test` | **297 cases / 13 files** | timer engine (including a fast-check model test), the timing flow (scenarios + invariants over random input sequences), the page watcher, `readPage` (every screen of a quiz / unit test / course challenge), site-profile helpers, controller (jsdom end to end, including practice switching and the summary row model), storage and the write queue, summary row ordering, panel/popup, i18n |
+| Unit tests | `pnpm run test` | **300 cases / 13 files** | timer engine (including a fast-check model test), the timing flow (scenarios + invariants over random input sequences), the page watcher, `readPage` (every screen of a quiz / unit test / course challenge), site-profile helpers, controller (jsdom end to end, including practice switching and the summary row model), storage and the write queue, summary row ordering, panel/popup, i18n |
 | Build check | `node scripts/verify-dist.mjs` | **61 checks** | manifest parses and every file it references exists, permission allowlist, content-script match scope, no network/dynamic-execution code in `dist/*.js`, icon sizes, `_locales` and every `__MSG_*` resolves |
 | Real browser | `pnpm run verify:edge`, `verify:startcard`, `verify:practice-switch` | end to end | loads `dist/` as an unpacked extension into real Edge and reads the panel's Shadow DOM and `chrome.storage.local` over CDP |
 

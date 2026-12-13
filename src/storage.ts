@@ -277,10 +277,14 @@ async function readRecordEntries(area: StorageArea): Promise<StoredRecordEntries
   return { legacy, keys, values: keys.map((key) => all[key]) };
 }
 
+/** Every stored record, legacy list first, folded and sanitised but NOT capped. */
+function allRecordsFromEntries(entries: StoredRecordEntries): QuestionRecord[] {
+  return sanitizeRecords({ version: 1, records: [...entries.legacy, ...entries.values] });
+}
+
+/** What a reader shows: the newest `MAX_RECORDS`. */
 function recordsFromEntries(entries: StoredRecordEntries): QuestionRecord[] {
-  return sanitizeRecords({ version: 1, records: [...entries.legacy, ...entries.values] }).slice(
-    -MAX_RECORDS,
-  );
+  return allRecordsFromEntries(entries).slice(-MAX_RECORDS);
 }
 
 export async function loadRecords(area: StorageArea | null): Promise<QuestionRecord[]> {
@@ -337,9 +341,12 @@ export async function addRecord(
   if (!area) return null;
   try {
     const entries = await readRecordEntries(area);
-    const existing = recordsFromEntries(entries);
+    // "Already stored" is checked against everything stored, not only what a
+    // reader shows: a stretch older than the newest MAX_RECORDS is still there.
+    const all = allRecordsFromEntries(entries);
+    const existing = all.slice(-MAX_RECORDS);
     const stretch = stretchKey(record);
-    if (existing.some((stored) => stretchKey(stored) === stretch)) return existing;
+    if (all.some((stored) => stretchKey(stored) === stretch)) return existing;
 
     await area.set({ [recordStorageKey(record, now)]: record });
 

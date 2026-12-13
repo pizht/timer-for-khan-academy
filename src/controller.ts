@@ -455,7 +455,9 @@ export class ContentController {
   /** The same question is back: carry on from the value it was frozen at. */
   private unfreeze(now: number): void {
     const engine = this.engine;
-    if (!engine || engine.getPhase() !== 'paused') return;
+    // Only our own freeze is undone here, never the learner's pause - even if an
+    // `unfreeze` was already queued when the clock turned out to be theirs.
+    if (!engine || !engine.isAutoPaused()) return;
     engine.resume(now);
     this.lastEvent = { key: 'event.identityRestored' };
     void this.checkpoint(now, true);
@@ -739,10 +741,14 @@ export class ContentController {
     // The practice as well as the position: two practices both on "1 of 4"
     // share a key, and for one render after moving from A to B the flow is
     // already on B while A's timer is still waiting to be parked.
+    // And the LIVE address: an SPA route change can be rendered by the 250 ms
+    // tick before the watcher's next reading reaches the flow, and the page it
+    // shows is then no longer the practice this timer belongs to.
     return (
       isTimingOnScreen(this.flow) &&
       question.key === engine.questionKey &&
-      question.exerciseKey === engine.exerciseKey
+      question.exerciseKey === engine.exerciseKey &&
+      engine.exerciseKey === exerciseKeyFromUrl(location.href)
     );
   }
 

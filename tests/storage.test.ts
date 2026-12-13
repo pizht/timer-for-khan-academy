@@ -413,6 +413,19 @@ describe('the cap counts distinct stretches, not keys', () => {
     expect(Object.keys(area.data).filter((key) => key.startsWith(RECORD_KEY_PREFIX))).toHaveLength(MAX_RECORDS);
   });
 
+  it('does not store again a stretch older than the newest MAX_RECORDS', async () => {
+    const area = new FakeArea();
+    const old = makeRecord({ id: 'old_1', startedAt: 1_600_000_000_000 });
+    area.data[RECORDS_KEY] = { version: 1, records: [old] };
+    seed(area, MAX_RECORDS); // 500 newer distinct stretches: `old` is no longer shown
+    expect((await loadRecords(area)).some((record) => record.id === 'old_1')).toBe(false);
+
+    await addRecord(area, { ...old, id: 'old_1_again' }, 1_900_000_000_000);
+    const keys = Object.keys(area.data).filter((key) => key.startsWith(RECORD_KEY_PREFIX));
+    expect(keys).toHaveLength(MAX_RECORDS);
+    expect((await loadRecords(area)).some((record) => record.id === 'old_1_again')).toBe(false);
+  });
+
   it('keeps the legacy list until DISTINCT newer stretches fill the cap', async () => {
     const area = new FakeArea();
     area.data[RECORDS_KEY] = {
