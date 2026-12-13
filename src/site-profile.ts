@@ -49,10 +49,34 @@ export interface SelectorStrategy {
 const first = (selector: string) => (root: ParentNode): Element | null =>
   root.querySelector(selector);
 
+/**
+ * Is a question's answer form on the page?
+ *
+ * [OBS][VER] Perseus renders the whole question, every answer widget included,
+ * inside `form[name="answerform"]` - on exercises, quizzes, unit tests and
+ * course challenges alike. Its presence (together with a `-current` progress
+ * cell, see `readPage`) is what "a question is being solved" means.
+ */
+export function isAnswerFormPresent(doc: ParentNode): boolean {
+  return doc.querySelector('form[name="answerform"]') !== null;
+}
+
 /** Submit / check-answer control, also used to timestamp the first submission. */
 export const SUBMIT_BUTTON: SelectorStrategy[] = [
   // [OBS] The exercise's primary "Check" button.
   { name: 'exercise-check-answer', select: first('[data-testid="exercise-check-answer"]') },
+];
+
+/**
+ * The control that moves on once a question is done.
+ *
+ * [OBS][VER] `exercise-next-question` replaces Check after a correct answer, a
+ * correct retry or a confirmed skip, on exercises, quizzes, unit tests and
+ * course challenges; on the last question it is labelled "Show summary".
+ * Clicking it is the last moment the finished question is on screen.
+ */
+export const NEXT_QUESTION_BUTTON: SelectorStrategy[] = [
+  { name: 'exercise-next-question', select: first('[data-testid="exercise-next-question"]') },
 ];
 
 /**
@@ -238,7 +262,7 @@ export function isSummaryPage(doc: ParentNode): boolean {
   // "summary" on a page where the learner had not even started. Excluding the
   // card by its own testid keeps the two apart.
   if (doc.querySelector('[data-testid="start-task-card-summary"]')) return false;
-  if (doc.querySelector('form[name="answerform"]')) return false;
+  if (isAnswerFormPresent(doc)) return false;
   if (doc.querySelectorAll('[data-testid^="exercise-progress-"]').length > 0) return false;
   return doc.querySelector('.bibliotron-exercise') !== null;
 }
@@ -325,7 +349,7 @@ export function readPage(doc: ParentNode, url: string): PageState {
   if (isStartCardPresent(doc)) return { screen: 'start-card', exerciseKey, question: null };
   if (isSummaryPage(doc)) return { screen: 'summary', exerciseKey, question: null };
   const progress = readProgress(doc);
-  if (progress && doc.querySelector('form[name="answerform"]')) {
+  if (progress && isAnswerFormPresent(doc)) {
     return {
       screen: 'question',
       exerciseKey,

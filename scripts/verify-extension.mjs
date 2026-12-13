@@ -1137,8 +1137,11 @@ async function main() {
         (await cdp.evaluate(READ_PANEL))?.visible === false,
         'no question is being timed here',
       );
+      // Only where the summary was reached: a run that ended in a Khan
+      // Academy transition is already reported as inconclusive above, and
+      // the page then shows neither a question nor a summary to agree with.
+      await checkAgreesWithPage(cdp, 'exercise, at the summary');
     }
-    await checkAgreesWithPage(cdp, 'exercise, at the summary');
 
     // 10. The extension's own popup page: real storage, real settings, real records.
     const extensionId = unpackedExtensionId(DIST);

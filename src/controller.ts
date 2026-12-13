@@ -55,11 +55,13 @@ import {
 import {
   CORRECT_INDICATORS,
   INCORRECT_INDICATORS,
+  NEXT_QUESTION_BUTTON,
   SKIP_BUTTON,
   START_OVER_BUTTON,
   SUBMIT_BUTTON,
   SUMMARY_HOST,
   exerciseKeyFromUrl,
+  isAnswerFormPresent,
   isStartCardPresent,
   progressLabel,
   readSubmissionOutcome,
@@ -148,7 +150,7 @@ export class ContentController {
   private get warningText(): string | null {
     const question = this.flow.question;
     if (!question || this.flow.summary || isTimingOnScreen(this.flow)) return null;
-    const reason = document.querySelector('form[name="answerform"]')
+    const reason = isAnswerFormPresent(document)
       ? 'no stable identity signal for this question'
       : 'question region not found';
     return render({ key: 'warning.uncertainPaused', params: { reason } });
@@ -291,14 +293,15 @@ export class ContentController {
     void saveSession(this.area, engine.serialize(now));
 
     if (restored) {
-      // Tell the flow what the restored clock is: answered already, paused by
-      // the learner, or with an answer submitted.
-      this.flow = step(this.flow, {
+      // Tell the flow what the restored clock is: answered already, or paused
+      // - and by whom, because only our own freeze may resume by itself.
+      this.dispatch({
         type: 'restored',
-        submitted: engine.getFirstSubmission() !== null,
+        exerciseKey: question.exerciseKey,
+        key: question.key,
         finished: engine.getPhase() === 'finished',
-        paused: engine.getPhase() === 'paused',
-      }).state;
+        paused: engine.getPhase() !== 'paused' ? null : engine.isAutoPaused() ? 'frozen' : 'learner',
+      });
       // A question answered before the reload whose record never reached
       // storage gets it now (and is not written twice if it did).
       if (engine.getPhase() === 'finished') this.completeCurrentQuestion(now, 'answered-correct');
@@ -674,7 +677,7 @@ export class ContentController {
   /** The detection details the popup shows. */
   private statusDiagnostics(): Record<string, unknown> {
     const page: PageState | null = this.flow.page;
-    const formPresent = document.querySelector('form[name="answerform"]') !== null;
+    const formPresent = isAnswerFormPresent(document);
     const position = page?.question ?? null;
     return {
       regionFound: formPresent,
@@ -731,8 +734,16 @@ export class ContentController {
   private shouldShowPanel(): boolean {
     if (!this.settings.overlayVisible) return false;
     const engine = this.engine;
-    if (!engine || engine.questionKey !== this.timed?.key) return false;
-    return isTimingOnScreen(this.flow) && this.flow.question?.key === engine.questionKey;
+    const question = this.flow.question;
+    if (!engine || !question || engine.questionKey !== this.timed?.key) return false;
+    // The practice as well as the position: two practices both on "1 of 4"
+    // share a key, and for one render after moving from A to B the flow is
+    // already on B while A's timer is still waiting to be parked.
+    return (
+      isTimingOnScreen(this.flow) &&
+      question.key === engine.questionKey &&
+      question.exerciseKey === engine.exerciseKey
+    );
   }
 
   private render(): void {
@@ -847,6 +858,15 @@ export class ContentController {
         if (clickedControl(target, SKIP_BUTTON) !== null) {
           this.lastEvent = { key: 'event.skipClicked' };
           this.dispatch({ type: 'skip' });
+          return;
+        }
+        if (clickedControl(target, NEXT_QUESTION_BUTTON) !== null) {
+          // Read the page NOW, in the capture phase, before the page reacts:
+          // the finished question is still on screen. Readings are throttled,
+          // and a Next clicked right after it appeared could otherwise take
+          // the page to the summary before the "finished" reading went out -
+          // and an unfinished question on a summary is a dropped question.
+          this.watcher?.reread('next-clicked');
           return;
         }
         if (clickedControl(target, START_OVER_BUTTON) === null) return;

@@ -293,6 +293,30 @@ export async function loadRecords(area: StorageArea | null): Promise<QuestionRec
 }
 
 /**
+ * Split the per-record keys, oldest first, into those holding a distinct
+ * stretch and those that only repeat one an earlier key already holds - which
+ * two tabs racing to store the same stretch can produce (the copy is folded
+ * away on read, see `sanitizeRecords`). A value that is not a readable record
+ * counts as a repeat too: no reader shows it either.
+ */
+function classifyRecordKeys(entries: StoredRecordEntries): { distinct: string[]; repeats: string[] } {
+  const seen = new Set<string>();
+  const distinct: string[] = [];
+  const repeats: string[] = [];
+  entries.keys.forEach((key, i) => {
+    const [stored] = sanitizeRecords({ version: 1, records: [entries.values[i]] });
+    const stretch = stored ? stretchKey(stored) : null;
+    if (stretch === null || seen.has(stretch)) {
+      repeats.push(key);
+      return;
+    }
+    seen.add(stretch);
+    distinct.push(key);
+  });
+  return { distinct, repeats };
+}
+
+/**
  * Store one record, keeping only the newest `MAX_RECORDS`.
  * Returns the resulting list as this writer sees it, or null when the write
  * failed.
@@ -319,12 +343,16 @@ export async function addRecord(
 
     await area.set({ [recordStorageKey(record, now)]: record });
 
-    // Cap: drop the oldest per-record keys, and the legacy list once the newer
+    // Cap, counted in distinct stretches (what a reader shows), not in keys:
+    // drop the oldest per-record keys beyond the cap, any key that only repeats
+    // a stretch an earlier key holds, and the legacy list once the newer
     // records alone fill the cap (it is then never shown). Removing is safe to
     // race: it never writes anything back.
-    const overflow = entries.keys.length + 1 - MAX_RECORDS;
-    const stale = overflow > 0 ? entries.keys.slice(0, overflow) : [];
-    if (entries.legacy.length > 0 && entries.keys.length + 1 >= MAX_RECORDS) stale.push(RECORDS_KEY);
+    const { distinct, repeats } = classifyRecordKeys(entries);
+    const newer = distinct.length + 1;
+    const overflow = newer - MAX_RECORDS;
+    const stale = [...repeats, ...(overflow > 0 ? distinct.slice(0, overflow) : [])];
+    if (entries.legacy.length > 0 && newer >= MAX_RECORDS) stale.push(RECORDS_KEY);
     if (stale.length > 0) await area.remove(stale).catch(() => undefined);
 
     return [...existing, record].slice(-MAX_RECORDS);
@@ -644,6 +672,7 @@ export function sanitizeSession(raw: unknown): TimerSerialized | null {
         ? raw['firstSubmissionOutcome']
         : null,
     wasPaused: toBoolean(raw['wasPaused'], false),
+    autoPaused: toBoolean(raw['autoPaused'], false),
     savedAt,
   };
 }

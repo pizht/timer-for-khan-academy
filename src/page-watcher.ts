@@ -20,7 +20,7 @@
  * change the region's content, never the reading.
  */
 
-import { progressLabel, readPage, readProgress, type PageState } from './site-profile.js';
+import { isAnswerFormPresent, progressLabel, readPage, readProgress, type PageState } from './site-profile.js';
 
 export interface WatcherDiagnostics {
   /** The answer form is on the page. */
@@ -153,7 +153,7 @@ export class PageWatcher {
     this.lastDiagnosticsAt = now;
     const question = this.lastPage?.question ?? null;
     this.callbacks.onDiagnostics({
-      regionFound: document.querySelector('form[name="answerform"]') !== null,
+      regionFound: isAnswerFormPresent(document),
       screen: this.lastPage?.screen ?? 'unread',
       progress: question ? progressLabel({ ...question, raw: '' }) : null,
       progressRaw: readProgress(document)?.raw ?? null,

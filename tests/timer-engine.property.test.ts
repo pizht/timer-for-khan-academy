@@ -30,6 +30,8 @@ interface Model {
   pausedMs: number;
   /** The learner (not the extension) pressed Pause since the last reset. */
   sawPause: boolean;
+  /** The pause in progress, if any, is the extension's automatic freeze. */
+  autoPaused: boolean;
   /** A beep was already emitted for the current expiry. */
   beeped: boolean;
   submission: { at: number; outcome: FirstSubmissionOutcome } | null;
@@ -51,6 +53,7 @@ function checkAgainstModel(m: Model, r: Real): void {
   expect(engine.totalPausedMs(m.now)).toBe(m.pausedMs);
   expect(engine.getFirstSubmission()).toEqual(m.submission);
   expect(engine.hasSeenPause()).toBe(m.sawPause);
+  expect(engine.isAutoPaused()).toBe(m.phase === 'paused' && m.autoPaused);
 
   const snap = engine.snapshot(m.now);
   expect(snap.elapsedMs).toBeGreaterThanOrEqual(0);
@@ -84,6 +87,7 @@ class Pause implements Cmd {
     expect(changed).toBe(m.phase === 'running');
     if (changed) {
       m.phase = 'paused';
+      m.autoPaused = this.automatic;
       if (!this.automatic) m.sawPause = true;
     }
     checkAgainstModel(m, r);
@@ -122,6 +126,7 @@ class Reset implements Cmd {
     m.elapsedMs = 0;
     m.pausedMs = 0;
     m.sawPause = false;
+    m.autoPaused = false;
     m.beeped = false;
     m.submission = null;
     checkAgainstModel(m, r);
@@ -279,6 +284,7 @@ describe('TimerEngine - model-based properties', () => {
           elapsedMs: 0,
           pausedMs: 0,
           sawPause: false,
+          autoPaused: false,
           beeped: false,
           submission: null,
         };

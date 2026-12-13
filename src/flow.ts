@@ -35,8 +35,6 @@ export interface TimedQuestion {
   done: boolean;
   /** Its clock was frozen by us because the page stopped showing it. */
   frozen: boolean;
-  /** A first answer was submitted (tells a confirmed skip from a correct retry). */
-  submitted: boolean;
 }
 
 export interface FlowState {
@@ -70,8 +68,19 @@ export type FlowInput =
   /** The learner reset the current question's clock from the panel. */
   | { type: 'reset' }
   | { type: 'learner-pause'; paused: boolean }
-  /** `begin` found a saved session for the question and restored it. */
-  | { type: 'restored'; submitted: boolean; finished: boolean; paused: boolean };
+  /**
+   * `begin` found a saved session for the question and restored it. Carries
+   * the question it was restored FOR: storage is read before this arrives, and
+   * the page may have moved on to another question in the meantime.
+   */
+  | {
+      type: 'restored';
+      exerciseKey: string;
+      key: string;
+      finished: boolean;
+      /** Saved while paused, and by whom: the learner, or our own freeze. */
+      paused: 'learner' | 'frozen' | null;
+    };
 
 export interface QuestionRef {
   exerciseKey: string;
@@ -123,14 +132,8 @@ export function step(state: FlowState, input: FlowInput): FlowStep {
     case 'page':
       return onPage(state, input.page, input.url);
     case 'submit':
-      return {
-        state: {
-          ...state,
-          skipArmed: false,
-          question: state.question ? { ...state.question, submitted: true } : null,
-        },
-        effects: [],
-      };
+      // Checking an answer cancels a Skip that was opened and dismissed.
+      return { state: { ...state, skipArmed: false }, effects: [] };
     case 'skip':
       return { state: { ...state, skipArmed: true }, effects: [] };
     case 'start-over':
@@ -167,15 +170,25 @@ export function step(state: FlowState, input: FlowInput): FlowStep {
       };
     case 'restored': {
       const question = state.question;
-      if (!question) return { state, effects: [] };
-      return {
-        state: {
-          ...state,
-          learnerPaused: input.paused,
-          question: { ...question, submitted: input.submitted, done: question.done || input.finished },
-        },
-        effects: [],
-      };
+      // The page moved on while the session was being read: it belongs to a
+      // question that is no longer the one being timed.
+      if (!question || question.key !== input.key || question.exerciseKey !== input.exerciseKey) {
+        return { state, effects: [] };
+      }
+      const done = question.done || input.finished;
+      if (input.paused === 'learner') {
+        return { state: { ...state, learnerPaused: true, question: { ...question, done } }, effects: [] };
+      }
+      if (input.paused === 'frozen') {
+        // Our own freeze from before the reload: the question is back on screen
+        // now, so it resumes; if it is not, it resumes when it is.
+        const onScreen = isTimingOnScreen(state);
+        return {
+          state: { ...state, question: { ...question, done, frozen: !onScreen } },
+          effects: onScreen ? [{ type: 'unfreeze' }] : [],
+        };
+      }
+      return { state: { ...state, question: { ...question, done } }, effects: [] };
     }
   }
 }
@@ -190,7 +203,6 @@ function newQuestion(page: PageState): TimedQuestion {
     state: q.state,
     done: false,
     frozen: false,
-    submitted: false,
   };
 }
 
@@ -260,9 +272,11 @@ function onPage(previous: FlowState, page: PageState, url: string): FlowStep {
       question = { ...question, state: reading.state };
     }
     // Next has replaced Check: the question is over even when the state word
-    // did not move - a correct RETRY keeps the first attempt's `incorrect`.
+    // did not move - a correct RETRY keeps the first attempt's `incorrect`, and
+    // so does a Skip confirmed after a wrong answer. A Skip still armed is what
+    // tells them apart: Check (the retry) disarms it.
     if (reading.finished && !question.done) {
-      const reason = !question.submitted && state.skipArmed ? 'skipped' : 'answered-correct';
+      const reason = state.skipArmed ? 'skipped' : 'answered-correct';
       effects.push({ type: 'complete', reason });
       question = { ...question, done: true };
     }

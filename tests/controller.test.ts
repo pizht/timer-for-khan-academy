@@ -22,7 +22,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContentController } from '../src/controller.js';
-import { OVERLAY_HOST_ID } from '../src/overlay.js';
+import { OVERLAY_HOST_ID, OverlayView } from '../src/overlay.js';
+import { exerciseKeyFromUrl } from '../src/site-profile.js';
 import { RECORD_KEY_PREFIX, sessionKey } from '../src/storage.js';
 import { SUMMARY_HOST_ID } from '../src/summary-view.js';
 import { formatDuration } from '../src/timer-engine.js';
@@ -1568,5 +1569,119 @@ describe('one question is one record, however often the learner leaves the page'
     expect(records).toHaveLength(2);
     expect(records.map((record) => record['questionIndex'])).toEqual([0, 1]);
     expect(new Set(records.map((record) => record['startedAt'])).size).toBe(2);
+  });
+});
+
+describe('timing across a reload, a practice switch and a fast Next', () => {
+  it('a question frozen by the extension resumes after a reload, once it is back on screen', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    // The question area goes away: the extension freezes the clock itself.
+    document.querySelector('.framework-perseus')?.remove();
+    await advance(2000);
+    expect(diagnostics()).toMatchObject({ autoPausedForIdentity: true, enginePhase: 'paused' });
+    expect(savedSession(data, EXERCISE_A)['autoPaused']).toBe(true);
+
+    // Reload, onto the same question.
+    leaveThePage();
+    controller.dispose();
+    controller = null;
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    // It was OUR freeze, not the learner's pause: the clock carries on from the
+    // frozen value instead of staying paused until the learner notices.
+    expect(diagnostics()).toMatchObject({ enginePhase: 'running', autoPausedForIdentity: false });
+    expect(panelVisible()).toBe(true);
+    expect(displayedMs()).toBeGreaterThanOrEqual(5000);
+  });
+
+  it('a question the LEARNER paused stays paused across a reload', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    clickOverlay('pause');
+    await advance(500);
+    expect(savedSession(data, EXERCISE_A)['autoPaused']).toBe(false);
+
+    leaveThePage();
+    controller.dispose();
+    controller = null;
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    expect(diagnostics()).toMatchObject({ enginePhase: 'paused' });
+  });
+
+  it("never shows practice A's clock on practice B, even when both are on question 1 of 4", async () => {
+    installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(5000);
+
+    // Watch every visibility decision, not only the state things settle in:
+    // the flow moves to B at once, while A's timer is parked a moment later.
+    const shownForAnotherPractice: string[] = [];
+    const setVisible = OverlayView.prototype.setVisible;
+    const spy = vi.spyOn(OverlayView.prototype, 'setVisible').mockImplementation(function (
+      this: OverlayView,
+      visible: boolean,
+    ) {
+      const engine = (controller as unknown as { engine: { exerciseKey: string } | null } | null)?.engine;
+      if (visible && engine && engine.exerciseKey !== exerciseKeyFromUrl(location.href)) {
+        shownForAnotherPractice.push(engine.exerciseKey);
+      }
+      return setVisible.call(this, visible);
+    });
+
+    window.history.pushState({}, '', EXERCISE_B);
+    setPage(exerciseDom({ index: 0, total: 4, stem: 'Subtract. 900-1' }));
+    await advance(3000);
+    spy.mockRestore();
+
+    expect(shownForAnotherPractice).toEqual([]);
+    expect(panelVisible()).toBe(true);
+    expect(displayedMs()).toBeLessThan(4000);
+  });
+
+  it('records the last question when Next is clicked the instant it appears', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 3, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    // A wrong answer first, so the retry below keeps the state word `incorrect`
+    // and only the controls show that the question is over.
+    document
+      .querySelector('[data-testid="exercise-progress-3-incomplete-current"]')
+      ?.setAttribute('data-testid', 'exercise-progress-3-incorrect-current');
+    await advance(1000);
+
+    // In one go, faster than any reading can be scheduled: the correct retry
+    // replaces Check with Next, Next is clicked, and the summary replaces the page.
+    replaceCheckWithAdvance();
+    document
+      .querySelector('[data-testid="exercise-next-question"]')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    setPage(summaryDom());
+    await advance(3000);
+
+    expect(savedRecords(data)).toHaveLength(1);
+    expect(savedRecords(data)[0]).toMatchObject({ questionIndex: 3, endReason: 'answered-correct' });
+    expect(summaryRowCount()).toBeGreaterThanOrEqual(1);
   });
 });

@@ -52,15 +52,19 @@ class MemoryArea implements StorageArea {
 }
 
 /**
- * A view of `backing` whose every call is released by the fast-check
- * scheduler. Several views over ONE backing area are several extension
- * contexts (tabs, the popup) sharing one `chrome.storage.local`.
+ * A view of `backing` whose every call TAKES EFFECT when the fast-check
+ * scheduler releases it: each call waits on a scheduled gate before touching
+ * the data. (`scheduleFunction` would run the call at once and only delay its
+ * result, so a `set` issued first would always land first.) Several views over
+ * ONE backing area are several extension contexts (tabs, the popup) sharing
+ * one `chrome.storage.local`.
  */
 function scheduledArea(s: fc.Scheduler, backing: MemoryArea): StorageArea {
+  const gate = (label: string): Promise<unknown> => s.schedule(Promise.resolve(label), label);
   return {
-    get: s.scheduleFunction((keys: string | string[] | null) => backing.get(keys)),
-    set: s.scheduleFunction((items: Record<string, unknown>) => backing.set(items)),
-    remove: s.scheduleFunction((keys: string | string[]) => backing.remove(keys)),
+    get: (keys) => gate('get').then(() => backing.get(keys)),
+    set: (items) => gate('set').then(() => backing.set(items)),
+    remove: (keys) => gate('remove').then(() => backing.remove(keys)),
   };
 }
 

@@ -102,6 +102,14 @@ export interface TimerSerialized {
    * Sessions saved by older versions lack it and read as false.
    */
   wasPaused: boolean;
+  /**
+   * The session was saved while paused by the EXTENSION (an automatic freeze:
+   * the page had stopped showing the question), not by the learner. A restored
+   * freeze resumes when the question is on screen; a learner's pause never
+   * resumes by itself. Sessions saved by older versions lack it and read as a
+   * learner's pause, which is how they were always restored.
+   */
+  autoPaused: boolean;
   /** Wall clock of the last checkpoint write, for diagnostics. */
   savedAt: number;
 }

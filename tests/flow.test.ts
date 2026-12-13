@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   INITIAL_FLOW,
   isTimingOnScreen,
+  questionKeyOf,
   step,
   type FlowEffect,
   type FlowInput,
@@ -35,6 +36,10 @@ const screen = (kind: 'start-card' | 'summary' | 'other', exerciseKey = A): Page
   question: null,
 });
 const page = (p: PageState, url = p.exerciseKey === B ? URL_B : URL_A): FlowInput => ({ type: 'page', page: p, url });
+const restored = (
+  index: number,
+  { finished = false, paused = null as 'learner' | 'frozen' | null, exerciseKey = A, total = 4 } = {},
+): FlowInput => ({ type: 'restored', exerciseKey, key: questionKeyOf(index, total), finished, paused });
 
 /** Run inputs from a state, returning the final state and every effect type in order. */
 function run(inputs: FlowInput[], from: FlowState = INITIAL_FLOW): { state: FlowState; effects: FlowEffect[] } {
@@ -81,6 +86,19 @@ describe('flow - answering', () => {
     expect(types(viaState.effects)).toEqual(['begin', 'outcome', 'complete:skipped']);
     const viaControls = run([page(question(0)), { type: 'skip' }, page(question(0, { finished: true }))]);
     expect(types(viaControls.effects)).toEqual(['begin', 'complete:skipped']);
+  });
+
+  it('a Skip confirmed after a WRONG answer is a skip, not a correct answer', () => {
+    // The state word already reads `incorrect` from the wrong answer, so the
+    // skip only shows as Next replacing Check.
+    const { effects } = run([
+      page(question(0)),
+      { type: 'submit' },
+      page(question(0, { state: 'incorrect' })),
+      { type: 'skip' },
+      page(question(0, { state: 'incorrect', finished: true })),
+    ]);
+    expect(types(effects)).toEqual(['begin', 'outcome', 'complete:skipped']);
   });
 
   it('a Check after opening Skip cancels the skip', () => {
@@ -155,8 +173,34 @@ describe('flow - the question leaving the screen', () => {
   });
 
   it('a restored finished question counts as finished', () => {
-    const { state } = run([page(question(3)), { type: 'restored', submitted: true, finished: true, paused: false }]);
-    expect(state.question).toMatchObject({ done: true, submitted: true });
+    const { state } = run([page(question(3)), restored(3, { finished: true })]);
+    expect(state.question).toMatchObject({ done: true });
+  });
+
+  it("a restored freeze of OUR making resumes once the question is on screen; the learner's pause does not", () => {
+    // Saved while frozen (the question had left the screen), reloaded onto it.
+    const ours = run([page(question(1)), restored(1, { paused: 'frozen' })]);
+    expect(types(ours.effects)).toEqual(['begin', 'unfreeze']);
+    expect(ours.state.question?.frozen).toBe(false);
+    // Restored while the question is off screen again: it resumes when it is back.
+    const later = run([page(question(1)), page(screen('other')), restored(1, { paused: 'frozen' }), page(question(1))]);
+    expect(types(later.effects)).toEqual(['begin', 'freeze', 'unfreeze']);
+    // The learner's own pause stays a pause.
+    const theirs = run([page(question(1)), restored(1, { paused: 'learner' }), page(screen('other')), page(question(1))]);
+    expect(types(theirs.effects)).toEqual(['begin']);
+    expect(theirs.state.learnerPaused).toBe(true);
+  });
+
+  it('a session restored for a question the page has already left is ignored', () => {
+    // Storage was read for question 1; by the time it arrives, question 2 is up.
+    const { state, effects } = run([
+      page(question(0)),
+      page(question(1)),
+      restored(0, { finished: true, paused: 'learner' }),
+    ]);
+    expect(types(effects)).toEqual(['begin', 'finalize:question-change', 'begin']);
+    expect(state.question).toMatchObject({ index: 1, done: false });
+    expect(state.learnerPaused).toBe(false);
   });
 });
 
@@ -223,8 +267,13 @@ const inputArb: fc.Arbitrary<FlowInput> = fc.oneof(
   {
     weight: 1,
     arbitrary: fc
-      .record({ submitted: fc.boolean(), finished: fc.boolean(), paused: fc.boolean() })
-      .map<FlowInput>((r) => ({ type: 'restored', ...r })),
+      .record({
+        exerciseKey: fc.constantFrom(A, B),
+        index: fc.integer({ min: 0, max: 3 }),
+        finished: fc.boolean(),
+        paused: fc.constantFrom<'learner' | 'frozen' | null>('learner', 'frozen', null),
+      })
+      .map<FlowInput>(({ exerciseKey, index, finished, paused }) => restored(index, { exerciseKey, finished, paused })),
   },
 );
 
@@ -284,14 +333,24 @@ describe('flow - properties', () => {
         let tracker: Tracker = { live: null, completed: false, frozen: false, summary: false };
         for (const input of inputs) {
           const { state: next, effects } = step(state, input);
+          // A restored session tells the flow what the controller's timer is,
+          // and is only applied to the question it was restored for.
+          const restoresLive =
+            input.type === 'restored' &&
+            state.question !== null &&
+            state.question.key === input.key &&
+            state.question.exerciseKey === input.exerciseKey;
+          if (input.type === 'restored' && !restoresLive) {
+            expect(next, 'a session restored for another question changed the flow').toEqual(state);
+          }
+          if (restoresLive && input.type === 'restored') {
+            if (input.finished) tracker = { ...tracker, completed: true };
+            if (input.paused === 'frozen') tracker = { ...tracker, frozen: true };
+          }
           if (state.summary && effects.length > 0) {
             expect(effects[0]?.type, 'anything but leaving while the summary is up').toBe('leave-summary');
           }
           for (const effect of effects) tracker = apply(tracker, effect, input, state);
-          // A restored session tells the flow what the controller's timer is.
-          if (input.type === 'restored' && tracker.live && input.finished) {
-            tracker = { ...tracker, completed: true };
-          }
           if (input.type === 'reset' && tracker.live) tracker = { ...tracker, completed: false };
           // Pause / Resume from the panel acts on the clock directly: whatever
           // the flow had frozen is now the learner's to control.

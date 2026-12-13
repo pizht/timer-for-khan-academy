@@ -107,6 +107,7 @@ function makeSession(overrides: Partial<TimerSerialized> = {}): TimerSerialized 
     firstSubmissionAt: null,
     firstSubmissionOutcome: null,
     wasPaused: false,
+    autoPaused: false,
     savedAt: 1_700_000_012_000,
     ...overrides,
   };
@@ -383,6 +384,48 @@ describe('records saved by an older version (shared list)', () => {
     const [stored] = await loadRecords(area);
     await addRecord(area, { ...stored!, id: 'rewrite' });
     expect((await loadRecords(area)).map((record) => record.id)).toEqual(['old_1']);
+  });
+});
+
+/**
+ * The cap counts what a reader shows - distinct stretches - not storage keys.
+ * Two tabs racing to store the same stretch leave two keys for it (the copy is
+ * folded away on read), and counting keys then dropped records early.
+ */
+describe('the cap counts distinct stretches, not keys', () => {
+  /** Put `n` per-record keys straight into storage, `repeatOf` repeating stretch 0. */
+  function seed(area: FakeArea, n: number, { repeat = false } = {}): void {
+    for (let i = 0; i < n; i += 1) {
+      const startedAt = 1_700_000_000_000 + (repeat && i === n - 1 ? 0 : i);
+      const record = makeRecord({ id: `k${i}`, startedAt });
+      area.data[`${RECORD_KEY_PREFIX}${String(i + 1).padStart(15, '0')}:000001:k${i}`] = record;
+    }
+  }
+
+  it('keeps every distinct stretch that fits, removing only the repeated key', async () => {
+    const area = new FakeArea();
+    seed(area, MAX_RECORDS, { repeat: true }); // 500 keys, 499 distinct stretches
+    expect(await loadRecords(area)).toHaveLength(MAX_RECORDS - 1);
+    await addRecord(area, makeRecord({ id: 'new', startedAt: 1_800_000_000_000 }));
+    const shown = await loadRecords(area);
+    expect(shown).toHaveLength(MAX_RECORDS);
+    expect(shown[0]?.id).toBe('k0'); // the oldest distinct stretch is still there
+    expect(Object.keys(area.data).filter((key) => key.startsWith(RECORD_KEY_PREFIX))).toHaveLength(MAX_RECORDS);
+  });
+
+  it('keeps the legacy list until DISTINCT newer stretches fill the cap', async () => {
+    const area = new FakeArea();
+    area.data[RECORDS_KEY] = {
+      version: 1,
+      records: [makeRecord({ id: 'old_1', startedAt: 1_600_000_000_000 }), makeRecord({ id: 'old_2', startedAt: 1_600_000_000_001 })],
+    };
+    seed(area, MAX_RECORDS - 1, { repeat: true }); // 499 keys, 498 distinct stretches
+    await addRecord(area, makeRecord({ id: 'new', startedAt: 1_800_000_000_000 }));
+    // 499 distinct newer stretches: the newest 500 still include one legacy record.
+    expect(area.data[RECORDS_KEY]).toBeDefined();
+    const shown = await loadRecords(area);
+    expect(shown).toHaveLength(MAX_RECORDS);
+    expect(shown[0]?.id).toBe('old_2');
   });
 });
 
