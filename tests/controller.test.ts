@@ -22,8 +22,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContentController } from '../src/controller.js';
-import { OVERLAY_HOST_ID } from '../src/question-detector.js';
-import { sessionKey } from '../src/storage.js';
+import { OVERLAY_HOST_ID, OverlayView } from '../src/overlay.js';
+import { exerciseKeyFromUrl } from '../src/site-profile.js';
+import { RECORD_KEY_PREFIX, sessionKey } from '../src/storage.js';
 import { SUMMARY_HOST_ID } from '../src/summary-view.js';
 import { formatDuration } from '../src/timer-engine.js';
 import { t } from '../src/i18n/index.js';
@@ -247,9 +248,12 @@ function savedSession(data: Record<string, unknown>, exerciseKey: string): Recor
   return (data[sessionKey(exerciseKey)] ?? {}) as Record<string, unknown>;
 }
 
+/** Stored records, oldest first: one `rec:` key per record (see `RECORD_KEY_PREFIX`). */
 function savedRecords(data: Record<string, unknown>): Array<Record<string, unknown>> {
-  return ((data['records'] as { records?: Array<Record<string, unknown>> } | undefined)?.records ??
-    []) as Array<Record<string, unknown>>;
+  return Object.keys(data)
+    .filter((key) => key.startsWith(RECORD_KEY_PREFIX))
+    .sort()
+    .map((key) => data[key] as Record<string, unknown>);
 }
 
 /** The panel's own Pause/Resume control, as the learner sees its label. */
@@ -1018,7 +1022,9 @@ describe('a question region that carries no position yet', () => {
     const session = savedSession(data, EXERCISE_A);
     expect(session['questionKey']).toBe('id:progress:1 of 4');
     expect(session['pausedMs']).toBe(0);
-    expect(typeof session['stemFingerprint']).toBe('string');
+    // Questions are no longer fingerprinted (see src/page-watcher.ts): the
+    // position the page reports is the identity, so the session carries none.
+    expect(session['stemFingerprint']).toBeNull();
   });
 
   it('resumes the accumulated time across a reload, without billing the load', async () => {
@@ -1563,5 +1569,143 @@ describe('one question is one record, however often the learner leaves the page'
     expect(records).toHaveLength(2);
     expect(records.map((record) => record['questionIndex'])).toEqual([0, 1]);
     expect(new Set(records.map((record) => record['startedAt'])).size).toBe(2);
+  });
+});
+
+describe('timing across a reload, a practice switch and a fast Next', () => {
+  it('a question frozen by the extension resumes after a reload, once it is back on screen', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    // The question area goes away: the extension freezes the clock itself.
+    document.querySelector('.framework-perseus')?.remove();
+    await advance(2000);
+    expect(diagnostics()).toMatchObject({ autoPausedForIdentity: true, enginePhase: 'paused' });
+    expect(savedSession(data, EXERCISE_A)['autoPaused']).toBe(true);
+
+    // Reload, onto the same question.
+    leaveThePage();
+    const frozenAt = savedSession(data, EXERCISE_A)['accumulatedMs'] as number;
+    controller.dispose();
+    controller = null;
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    // It was OUR freeze, not the learner's pause: the clock carries on from the
+    // frozen value instead of staying paused until the learner notices.
+    expect(diagnostics()).toMatchObject({ enginePhase: 'running', autoPausedForIdentity: false });
+    expect(panelVisible()).toBe(true);
+    // Carried on from the frozen value: not restarted from zero, and neither the
+    // 2 s off screen nor the reload itself added on top (the display counts
+    // whole seconds, and the question needs a reading before it resumes).
+    expect(frozenAt).toBeGreaterThanOrEqual(2500);
+    expect(frozenAt).toBeLessThanOrEqual(3500);
+    expect(displayedMs()).toBeGreaterThanOrEqual(frozenAt + 3000 - 1000);
+    expect(displayedMs()).toBeLessThanOrEqual(frozenAt + 3000);
+  });
+
+  it('a question the LEARNER paused stays paused across a reload', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    clickOverlay('pause');
+    await advance(500);
+    expect(savedSession(data, EXERCISE_A)['autoPaused']).toBe(false);
+
+    leaveThePage();
+    controller.dispose();
+    controller = null;
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    expect(diagnostics()).toMatchObject({ enginePhase: 'paused' });
+  });
+
+  it('hides the panel on the very next render after the address moves to another practice', async () => {
+    installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    // Right after a watcher poll (every 700 ms from the start), so the next
+    // render tick (every 250 ms) comes BEFORE the next reading of the page.
+    await advance(4900 + 10);
+    expect(panelVisible()).toBe(true);
+
+    // An SPA route change that touches nothing the watcher observes.
+    window.history.pushState({}, '', EXERCISE_B);
+    await advance(260);
+    expect(panelVisible()).toBe(false);
+  });
+
+  it("never shows practice A's clock on practice B, even when both are on question 1 of 4", async () => {
+    installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(5000);
+
+    // Watch every visibility decision, not only the state things settle in:
+    // the flow moves to B at once, while A's timer is parked a moment later.
+    const shownForAnotherPractice: string[] = [];
+    const setVisible = OverlayView.prototype.setVisible;
+    const spy = vi.spyOn(OverlayView.prototype, 'setVisible').mockImplementation(function (
+      this: OverlayView,
+      visible: boolean,
+    ) {
+      const engine = (controller as unknown as { engine: { exerciseKey: string } | null } | null)?.engine;
+      if (visible && engine && engine.exerciseKey !== exerciseKeyFromUrl(location.href)) {
+        shownForAnotherPractice.push(engine.exerciseKey);
+      }
+      return setVisible.call(this, visible);
+    });
+
+    window.history.pushState({}, '', EXERCISE_B);
+    setPage(exerciseDom({ index: 0, total: 4, stem: 'Subtract. 900-1' }));
+    await advance(3000);
+    spy.mockRestore();
+
+    expect(shownForAnotherPractice).toEqual([]);
+    expect(panelVisible()).toBe(true);
+    expect(displayedMs()).toBeLessThan(4000);
+  });
+
+  it('records the last question when Next is clicked the instant it appears', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 3, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    // A wrong answer first, so the retry below keeps the state word `incorrect`
+    // and only the controls show that the question is over.
+    document
+      .querySelector('[data-testid="exercise-progress-3-incomplete-current"]')
+      ?.setAttribute('data-testid', 'exercise-progress-3-incorrect-current');
+    await advance(1000);
+
+    // In one go, faster than any reading can be scheduled: the correct retry
+    // replaces Check with Next, Next is clicked, and the summary replaces the page.
+    replaceCheckWithAdvance();
+    document
+      .querySelector('[data-testid="exercise-next-question"]')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    setPage(summaryDom());
+    await advance(3000);
+
+    expect(savedRecords(data)).toHaveLength(1);
+    expect(savedRecords(data)[0]).toMatchObject({ questionIndex: 3, endReason: 'answered-correct' });
+    expect(summaryRowCount()).toBeGreaterThanOrEqual(1);
   });
 });

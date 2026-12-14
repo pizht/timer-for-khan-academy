@@ -76,6 +76,13 @@ export class TimerEngine {
   private firstSubmissionAt: number | null = null;
   private firstSubmissionOutcome: FirstSubmissionOutcome | null = null;
   private sawPause = false;
+  /**
+   * The CURRENT pause is an automatic freeze (the page stopped showing the
+   * question), not the learner's. Unlike `sawPause` it describes only the pause
+   * in progress, so it is what tells a restored paused session whether it may
+   * be resumed automatically.
+   */
+  private autoPaused = false;
 
   constructor(init: TimerEngineInit) {
     this.mode = init.mode;
@@ -120,6 +127,11 @@ export class TimerEngine {
 
   hasSeenPause(): boolean {
     return this.sawPause;
+  }
+
+  /** Paused right now, and by the extension rather than the learner. */
+  isAutoPaused(): boolean {
+    return this.phase === 'paused' && this.autoPaused;
   }
 
   getFirstSubmission(): { at: number; outcome: FirstSubmissionOutcome } | null {
@@ -184,6 +196,7 @@ export class TimerEngine {
     this.segmentStart = null;
     this.pauseStartedAt = now;
     this.phase = 'paused';
+    this.autoPaused = automatic;
     if (!automatic) this.sawPause = true;
     return true;
   }
@@ -214,6 +227,7 @@ export class TimerEngine {
     this.firstSubmissionAt = null;
     this.firstSubmissionOutcome = null;
     this.sawPause = false;
+    this.autoPaused = false;
     this.phase = 'idle';
     if (restart) this.start(now);
   }
@@ -339,6 +353,8 @@ export class TimerEngine {
       expiredAt: this.expiredAt,
       firstSubmissionAt: this.firstSubmissionAt,
       firstSubmissionOutcome: this.firstSubmissionOutcome,
+      wasPaused: this.sawPause,
+      autoPaused: this.isAutoPaused(),
       savedAt: now,
     };
   }
@@ -367,6 +383,8 @@ export class TimerEngine {
     engine.expiredAt = saved.expiredAt;
     engine.firstSubmissionAt = saved.firstSubmissionAt;
     engine.firstSubmissionOutcome = saved.firstSubmissionOutcome;
+    engine.sawPause = saved.wasPaused;
+    engine.autoPaused = saved.autoPaused;
 
     const wasRunning = saved.phase === 'running' || saved.phase === 'idle';
     if (wasRunning) {
