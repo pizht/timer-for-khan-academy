@@ -568,6 +568,35 @@ describe('record write queue (no torn read-modify-write)', () => {
 
     expect((await loadRecords(area)).map((record) => record.id)).toEqual(['rec_after_failure']);
   });
+
+  it('removes a stretch only after the write queued before it has landed', async () => {
+    // A question answered and then reset straight away: the add and the remove
+    // are both fired without being awaited, and the remove must win.
+    const area = new SlowArea();
+    const queue = createRecordQueue(area);
+    const keep = makeRecord({ id: 'rec_keep', questionKey: 'id:progress:1 of 2' });
+    const taken = makeRecord({ id: 'rec_taken', questionKey: 'id:progress:2 of 2' });
+
+    void queue.add(keep);
+    void queue.add(taken);
+    // Another copy of the same stretch (a new id) is still that stretch.
+    void queue.remove({ ...taken, id: 'rec_other_copy' });
+    await queue.flush();
+
+    expect((await loadRecords(area)).map((record) => record.id)).toEqual(['rec_keep']);
+  });
+
+  it('leaves storage untouched when the stretch to remove is not stored', async () => {
+    const area = new SlowArea();
+    const queue = createRecordQueue(area);
+    await queue.add(makeRecord({ id: 'rec_keep' }));
+    const setSpy = vi.spyOn(area, 'set');
+
+    await queue.remove(makeRecord({ id: 'rec_missing', questionKey: 'id:progress:9 of 9' }));
+
+    expect(setSpy).not.toHaveBeenCalled();
+    expect((await loadRecords(area)).map((record) => record.id)).toEqual(['rec_keep']);
+  });
 });
 
 /**

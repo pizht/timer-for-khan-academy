@@ -496,7 +496,7 @@ describe('leaving a practice for another one', () => {
     await advance(3000);
 
     // The learner submits and the page grades the answer correct; the record is
-    // held back until the question actually changes.
+    // written right away (see "closing the page right after answering").
     document
       .querySelector('[data-testid="exercise-check-answer"]')
       ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -505,7 +505,7 @@ describe('leaving a practice for another one', () => {
       ?.setAttribute('data-testid', 'exercise-progress-0-correct-current');
     await advance(3000);
 
-    expect(savedRecords(data)).toHaveLength(0);
+    expect(savedRecords(data)).toHaveLength(1);
 
     // Instead of advancing, the learner leaves for practice B.
     window.history.pushState({}, '', EXERCISE_B);
@@ -1412,10 +1412,15 @@ describe('the panel appears only over a question being solved', () => {
  * The learner answers a question and closes the tab (or reloads, or walks to
  * another page) before the next question renders.
  *
- * The record for a finished question is deliberately held back until the
- * question actually changes, so the end-of-exercise card can include it. If the
- * learner leaves first, nothing else will ever finalise it - so the unload hook
- * has to write it, exactly as it already writes the resumable session.
+ * REGRESSION (measured in real Edge with `scripts/capture/repro-multitab-race.mjs`
+ * E4): the record used to be held back until the question changed, and only the
+ * unload hook wrote it when the learner left first. In a real browser that write
+ * never landed - it reads the list before writing it, and the page is torn down
+ * before the read comes back - so the answer was lost every time. This in-memory
+ * storage answers instantly, which is why the old version of this test passed.
+ *
+ * The record is therefore written the moment the question is completed, with
+ * no unload hook involved at all.
  */
 describe('closing the page right after answering', () => {
   it('still stores the answer, with its time and no spurious pause', async () => {
@@ -1427,10 +1432,11 @@ describe('closing the page right after answering', () => {
     await controller.init();
     await advance(5000);
 
-    // Answer it correctly: the clock stops and the record is held.
+    // Answer it correctly: the clock stops and the record is written at once -
+    // before any unload hook has run.
     answerCorrectly(0);
     await advance(1000);
-    expect(savedRecords(data)).toHaveLength(0);
+    expect(savedRecords(data)).toHaveLength(1);
     expect(savedSession(data, EXERCISE_A)['phase']).toBe('finished');
 
     // The learner closes the tab instead of advancing.
@@ -1450,6 +1456,116 @@ describe('closing the page right after answering', () => {
     // never timed, so there is no "Paused 0:01" on the first question.
     expect(records[0]?.['pausedMs']).toBe(0);
     expect(Number(records[0]?.['durationMs'])).toBeGreaterThanOrEqual(4000);
+
+    // Leaving the page does not write it a second time.
+    expect(savedRecords(data)).toHaveLength(1);
+  });
+
+  it('stores the answer without any unload event at all', async () => {
+    // A real tab can be torn down before an unload hook's write completes, so
+    // the record must already be in storage with no pagehide / visibilitychange.
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    answerCorrectly(0);
+    await advance(100);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      exerciseKey: EXERCISE_A,
+      questionIndex: 0,
+      endReason: 'answered-correct',
+    });
+  });
+
+  it('takes the record back when the learner resets the answered question, and keeps only the retimed one', async () => {
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    answerCorrectly(0);
+    await advance(500);
+    const first = savedRecords(data);
+    expect(first).toHaveLength(1);
+
+    // "Reset this question" puts it back under timing: its record goes away.
+    clickOverlay('reset');
+    await advance(500);
+    expect(savedRecords(data)).toHaveLength(0);
+
+    // Timed again and finished (Check replaced by the advance control).
+    await advance(2000);
+    replaceCheckWithAdvance();
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(Number(records[0]?.['startedAt'])).toBeGreaterThan(Number(first[0]?.['startedAt']));
+  });
+
+  it('still takes the record back on a reset after the learner switched tabs and came back', async () => {
+    // A tab switch used to release the completed record (it was "written out"
+    // by the unload hook), so a later reset no longer knew it had to take the
+    // stored copy back, and the retimed answer then sat next to it: two rows
+    // for one question.
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    answerCorrectly(0);
+    await advance(500);
+    const first = savedRecords(data);
+    expect(first).toHaveLength(1);
+
+    leaveThePage();
+    await advance(2000);
+
+    clickOverlay('reset');
+    await advance(2000);
+    replaceCheckWithAdvance();
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(Number(records[0]?.['startedAt'])).toBeGreaterThan(Number(first[0]?.['startedAt']));
+  });
+
+  it('does not store a second copy when the question then changes or the summary appears', async () => {
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 2 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    await answerAndReplaceControls(0);
+    expect(savedRecords(data)).toHaveLength(1);
+    setPage(exerciseDom({ index: 1, total: 2, stem: 'Add. 251+608' }));
+    await advance(2500);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    await answerAndReplaceControls(1);
+    expect(savedRecords(data)).toHaveLength(2);
+    setPage(summaryDom());
+    await advance(4000);
+
+    const records = savedRecords(data);
+    expect(records.map((record) => record['questionIndex'])).toEqual([0, 1]);
   });
 });
 

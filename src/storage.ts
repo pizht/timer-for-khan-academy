@@ -368,10 +368,44 @@ export async function addRecord(
   }
 }
 
+/**
+ * Remove every stored copy of one stretch (see `stretchKey`): the per-record
+ * keys holding it. Like every other writer it only removes keys, never writes a
+ * list back, so it is safe to race with other tabs. A stretch still sitting in
+ * the legacy list is left there (that list is never rewritten).
+ * Returns the resulting list, or null when storage failed.
+ */
+export async function removeRecord(
+  area: StorageArea | null,
+  record: QuestionRecord,
+): Promise<QuestionRecord[] | null> {
+  if (!area) return null;
+  try {
+    const entries = await readRecordEntries(area);
+    const stretch = stretchKey(record);
+    const matching = entries.keys.filter((key, i) => {
+      const [stored] = sanitizeRecords({ version: 1, records: [entries.values[i]] });
+      return stored !== undefined && stretchKey(stored) === stretch;
+    });
+    if (matching.length === 0) return recordsFromEntries(entries);
+    await area.remove(matching);
+    const gone = new Set(matching);
+    return recordsFromEntries({
+      legacy: entries.legacy,
+      keys: entries.keys.filter((key) => !gone.has(key)),
+      values: entries.values.filter((_, i) => !gone.has(entries.keys[i] as string)),
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** Serialised writer for this context's records. */
 export interface RecordQueue {
   /** Append one record; resolves with the resulting list, or null on failure. */
   add(record: QuestionRecord): Promise<QuestionRecord[] | null>;
+  /** Remove one stretch, in order with every add queued before it. */
+  remove(record: QuestionRecord): Promise<QuestionRecord[] | null>;
   /** Resolve once every queued write has landed. */
   flush(): Promise<void>;
 }
@@ -397,6 +431,11 @@ export function createRecordQueue(area: StorageArea | null): RecordQueue {
     add(record) {
       const write = tail.then(() => addRecord(area, record));
       // Keep the chain usable even when a write fails (storage unreadable).
+      tail = write.catch(() => undefined);
+      return write;
+    },
+    remove(record) {
+      const write = tail.then(() => removeRecord(area, record));
       tail = write.catch(() => undefined);
       return write;
     },
