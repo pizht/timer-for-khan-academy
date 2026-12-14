@@ -162,12 +162,12 @@ class Cdp {
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
-  async evaluate(expression) {
-    const r = await this.send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-    });
+  async evaluate(expression, timeoutMs) {
+    const r = await this.send(
+      'Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true },
+      timeoutMs,
+    );
     if (r.exceptionDetails) {
       throw new Error(r.exceptionDetails.exception?.description ?? 'evaluate failed');
     }
@@ -215,13 +215,17 @@ async function pinLanguage(locale = 'zh-CN') {
     // `chrome.storage` is not there: writing at once failed at random (seen
     // twice in ~10 runs, once with this browser alone on the machine). Every
     // other popup use in this script waits for the page; this one now does too.
-    for (let i = 0; i < 50; i += 1) {
-      const ready = await popup
-        .evaluate(`typeof chrome !== 'undefined' && !!chrome.storage && document.readyState === 'complete'`)
+    // One overall deadline, and a short timeout per probe: a popup that has
+    // stopped answering must cost seconds, not 30 s per retry.
+    const deadline = Date.now() + 5000;
+    let ready = false;
+    while (!ready && Date.now() < deadline) {
+      ready = await popup
+        .evaluate(`typeof chrome !== 'undefined' && !!chrome.storage && document.readyState === 'complete'`, 1000)
         .catch(() => false);
-      if (ready) break;
-      await sleep(100);
+      if (!ready) await sleep(100);
     }
+    if (!ready) throw new Error('popup page not ready within 5 s');
     const written = await popup.evaluate(
       `new Promise((resolve) => {
          if (typeof chrome === 'undefined' || !chrome.storage) { resolve(false); return; }
