@@ -142,10 +142,14 @@ export class ContentController {
    * reads storage first, and the page was gone before the read came back.
    *
    * It stays here as the marker that this question is finished, and is what a
-   * reset takes back out of storage. Nothing else writes it: not a question
-   * change, not the summary, not leaving the page.
+   * reset takes back out of storage. Finished does not mean stored - that write
+   * can fail - so it is retried while the question stays on screen (see
+   * `retryUnstored`), and once more by whatever releases it (a question change,
+   * the summary, leaving the practice).
    */
   private pendingRecord: QuestionRecord | null = null;
+  /** A retry of `pendingRecord` is under way; see `retryUnstored`. */
+  private retryingRecord = false;
   /**
    * The last record that reached storage. A question answered and then left on
    * screen is written once, when it completes, and this is what stops the same
@@ -340,11 +344,12 @@ export class ContentController {
     if (!engine) return;
 
     // Self-heal: a completed record belonging to a DIFFERENT question would
-    // block this one's completion and silently lose a whole row. It is already
-    // stored (see `persistCompleted`), so just release it.
+    // block this one's completion and silently lose a whole row. Release it,
+    // making sure it is stored.
     const held = this.pendingRecord;
     if (held !== null && held.questionIndex !== null && held.questionIndex !== (this.timed?.index ?? null)) {
       this.pendingRecord = null;
+      void this.persistCompleted(held);
     }
     if (this.pendingRecord !== null) return;
 
@@ -355,12 +360,12 @@ export class ContentController {
       // is one question, timed once, and it already has its record.
       if (this.isStored(engine, final.startedAt)) return;
       this.pendingRecord = this.buildRecord(engine, final, now, reason);
-      this.persistCompleted(this.pendingRecord);
+      void this.persistCompleted(this.pendingRecord);
       return;
     }
     const final = engine.finish(now, reason);
     this.pendingRecord = this.buildRecord(engine, final, now, reason);
-    this.persistCompleted(this.pendingRecord);
+    void this.persistCompleted(this.pendingRecord);
     this.lastEvent = { key: reason === 'skipped' ? 'event.skipped' : 'event.answeredCorrect' };
     void this.checkpoint(now, true);
   }
@@ -384,36 +389,53 @@ export class ContentController {
 
   private async finalizeCurrentQuestion(now: number, reason: EndReason): Promise<void> {
     const engine = this.engine;
-    // A question that already completed was stored when it completed (see
-    // `persistCompleted`), with its frozen duration and the reason that actually
-    // stopped the clock: there is nothing left to write for it.
-    const completed = this.pendingRecord !== null;
+    // A question that already completed keeps the record built then, with its
+    // frozen duration and the reason that actually stopped the clock.
+    const held = this.pendingRecord;
     this.pendingRecord = null;
 
-    if (!engine) return;
+    if (!engine) {
+      if (held) await this.persistCompleted(held);
+      return;
+    }
 
     const final = engine.getPhase() === 'finished' ? engine.snapshot(now) : engine.finish(now, reason);
-    // A question whose record is already stored (the learner left the page on it
-    // and came back) is not recorded a second time - see `storedRecord`.
-    const record =
-      completed || this.isStored(engine, final.startedAt)
-        ? null
-        : this.buildRecord(engine, final, now, reason);
+    const record = held ?? this.buildRecord(engine, final, now, reason);
     this.engine = null;
     this.timed = null;
     await clearSession(this.area, engine.exerciseKey);
-    if (record === null || isNoiseRecord(record)) return;
+    await this.persistCompleted(record);
+  }
+
+  /**
+   * Make sure a finished question's record is in storage.
+   *
+   * Called the moment the question completes, while the page is certainly still
+   * alive (see `pendingRecord`), and again when the record is released, which is
+   * the retry if that first write failed. A record known to be stored is not
+   * written again, so records cleared in the popup meanwhile stay cleared; one
+   * whose write is still in flight is deduplicated by `addRecord`.
+   */
+  private async persistCompleted(record: QuestionRecord): Promise<void> {
+    if (isNoiseRecord(record)) return;
+    if (this.storedRecord !== null && stretchKey(this.storedRecord) === stretchKey(record)) return;
     await this.queueRecord(record);
   }
 
   /**
-   * Write a just-completed question's record now, while the page is certainly
-   * still alive - see `pendingRecord` for why this cannot wait for the question
-   * to change or for the page to be left.
+   * Retry a completed record whose write failed, while its question is still on
+   * screen. The retry made on leaving is not enough by itself: measured on
+   * khanacademy.org, clicking a link changes the route and then loads a whole
+   * new page about 200 ms later, which killed that retry about half the time.
    */
-  private persistCompleted(record: QuestionRecord): void {
-    if (isNoiseRecord(record)) return;
-    void this.queueRecord(record);
+  private async retryUnstored(): Promise<void> {
+    if (this.pendingRecord === null || this.retryingRecord) return;
+    this.retryingRecord = true;
+    try {
+      await this.persistCompleted(this.pendingRecord);
+    } finally {
+      this.retryingRecord = false;
+    }
   }
 
   /** Take a record back out of storage, in order with the queued writes. */
@@ -443,8 +465,8 @@ export class ContentController {
    * The learner left the practice the question belongs to - for another
    * practice, or a page with no question at all.
    *
-   *  - a question already answered or skipped was stored when it completed, so
-   *    only its session is dropped;
+   *  - a question already answered or skipped has its record (written when it
+   *    completed; retried here if that failed), so its session is dropped;
    *  - a question still being timed keeps its accumulated time in a session, so
    *    returning continues from where the learner stopped.
    *
@@ -456,11 +478,12 @@ export class ContentController {
     if (!engine) return;
     this.engine = null;
     this.timed = null;
-    const completed = this.pendingRecord !== null;
+    const held = this.pendingRecord;
     this.pendingRecord = null;
 
-    if (completed) {
+    if (held) {
       void clearSession(this.area, engine.exerciseKey);
+      void this.persistCompleted(held);
       this.lastEvent = { key: 'event.switchedSaved' };
     } else {
       const frozen =
@@ -538,8 +561,8 @@ export class ContentController {
 
   private async enterSummary(now: number): Promise<void> {
     const questionTotal = this.timed?.total ?? null;
-    // The last question never "changed", so its held record is written here.
-    // This is also what makes it available as a summary row.
+    // The last question never "changed", so it is finalised here: its record
+    // must be in storage before the rows are read back below.
     await this.finalizeCurrentQuestion(now, 'exercise-complete');
 
     const exerciseKey = this.currentExerciseKey || exerciseKeyFromUrl(location.href);
@@ -746,7 +769,10 @@ export class ContentController {
     }
     // Refresh the diagnostics roughly once a second so the support attribute
     // reflects reality even when nothing is changing.
-    if (this.tickCount % 4 === 0) this.watcher?.refreshDiagnostics();
+    if (this.tickCount % 4 === 0) {
+      this.watcher?.refreshDiagnostics();
+      void this.retryUnstored();
+    }
     this.render();
   }
 

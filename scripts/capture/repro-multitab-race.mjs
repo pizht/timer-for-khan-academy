@@ -14,6 +14,8 @@
  *   E3  popup setting change + panel collapse at the same moment -> settings
  *       overwritten with a stale copy?
  *   E4  answer a question, then close the tab -> is the held record written?
+ *   E5  the write made on completion fails once -> is the record still stored
+ *       after Next and on the summary (E5), or after an in-app page change (E5P)?
  *
  * Output: .tmp-caps/multitab-race/<stamp>/ (screenshots, storage dumps, a
  * write log captured inside each content script, and evidence.json).
@@ -21,7 +23,7 @@
  * Records are read through scripts/lib/stored-records.mjs (one `rec:` key each,
  * plus a legacy `records` list if one is left).
  *
- * Usage: pnpm run build && node scripts/capture/repro-multitab-race.mjs [E1,E2,E3,E3C,E4]
+ * Usage: pnpm run build && node scripts/capture/repro-multitab-race.mjs [E1,E2,E3,E3C,E4,E5,E5P]
  */
 
 import { spawn } from 'node:child_process';
@@ -35,10 +37,11 @@ import { storedRecords } from '../lib/stored-records.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DIST = path.join(ROOT, 'dist');
-const STAMP = new Date().toISOString().replace(/[:.]/g, '-');
+// The pid keeps probes started at the same moment out of each other's folder.
+const STAMP = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
 const OUT = path.join(ROOT, '.tmp-caps', 'multitab-race', STAMP);
 const PORT = 10600 + Math.floor(Math.random() * 300);
-const ONLY = new Set((process.argv[2] ?? 'E1,E2,E3,E4').split(','));
+const ONLY = new Set((process.argv[2] ?? 'E1,E2,E3,E4,E5,E5P').split(','));
 
 // Two URLs of the same "a+b" practice under different paths: the extension
 // derives the practice key from the full path, so these are two practices.
@@ -536,6 +539,175 @@ async function e4() {
   evidence.experiments[name] = result;
 }
 
+/**
+ * Make the next `times` record writes of this tab's content script fail, then
+ * let storage work again. Only `rec:` writes are touched.
+ */
+const failRecordWrites = (times) => `(() => {
+  const area = chrome.storage.local;
+  if (!area.__fail) {
+    const f = (area.__fail = { armed: 0, failed: 0, passed: 0 });
+    const set = area.set.bind(area);
+    area.set = async (items) => {
+      if (Object.keys(items || {}).some((k) => k.startsWith('rec:'))) {
+        if (f.armed > 0) { f.armed -= 1; f.failed += 1; throw new Error('injected: record write failed'); }
+        f.passed += 1;
+      }
+      return set(items);
+    };
+  }
+  area.__fail.armed = ${times};
+  return true;
+})()`;
+const FAIL_STATS = `chrome.storage.local.__fail`;
+
+/** What the page looks like when a step could not be done, for the evidence. */
+const PAGE_DIAG = `(() => ({
+  path: location.pathname,
+  ageMs: Math.round(performance.now()),
+  nav: performance.getEntriesByType('navigation')[0]?.type,
+  marker: window.__samePage === true,
+  form: !!document.querySelector('form[name="answerform"]'),
+  testids: Array.from(document.querySelectorAll('[data-testid^="exercise-"]')).map((e) => e.getAttribute('data-testid')).slice(0, 12),
+  text: (document.querySelector('main') || document.body).innerText.replace(/\\s+/g, ' ').slice(0, 200),
+}))()`;
+
+/** Wait until the question can be answered, on two readings in a row. */
+async function waitAnswerable(tab, ms = 15000) {
+  const end = Date.now() + ms;
+  let seen = 0;
+  while (Date.now() < end) {
+    const ok = await tab
+      .evaluate(`!!document.querySelector('form[name="answerform"] input') && !!document.querySelector('[data-testid="exercise-check-answer"]')`)
+      .catch(() => false);
+    seen = ok ? seen + 1 : 0;
+    if (seen >= 2) return true;
+    await sleep(400);
+  }
+  return false;
+}
+
+/** Open the practice until a question is really on screen (some loads show none). */
+async function openWithQuestion(label) {
+  for (let i = 1; i <= 4; i += 1) {
+    const tab = await openTab(URL_A, `${label}${i}`);
+    if ((await waitPanel(tab, 15000)) && (await waitAnswerable(tab))) return tab;
+    await tab.close();
+  }
+  return null;
+}
+
+/** E5: the write made on completion fails once; is the record still stored? */
+async function e5(part) {
+  const name = part === 'park' ? 'E5P-failed-write-leave' : 'E5-failed-write';
+  log(`\n[${name}] ${part === 'park' ? 'the first record write fails once, then the learner follows a link' : 'record writes fail until the learner leaves each question'}`);
+  await resetStorage();
+  const result = { questions: [] };
+  evidence.experiments[name] = result;
+  const count = async () => storedRecords(await storageDump()).length;
+
+  let tab;
+  if (part !== 'park') {
+    // Next question, and the summary after the last one.
+    tab = await openWithQuestion('F');
+    try {
+      if (!tab) throw new Error('no question could be opened');
+      for (let q = 1; q <= 8; q += 1) {
+        await tab.iso(failRecordWrites(1e6));
+        const before = await count();
+        if (!(await waitAnswerable(tab))) {
+          result.diag = await tab.evaluate(PAGE_DIAG).catch((e) => e.message);
+          log(`  page: ${JSON.stringify(result.diag)}`);
+          await tab.shot(`${name}-diag`);
+        }
+        const s = await answer(tab);
+        if (!s?.ok) throw new Error(`cannot answer question ${q}: ${JSON.stringify(s)}`);
+        await sleep(800);
+        const afterAnswer = await count();
+        const stats = await tab.iso(FAIL_STATS);
+        // Storage recovers only at the moment the learner leaves the question.
+        await tab.iso(failRecordWrites(0));
+        await tab.evaluate(CLICK_NEXT);
+        await sleep(5000);
+        const afterLeave = await count();
+        const card = await tab.evaluate(SUMMARY_CARD);
+        const row = { question: q, before, afterAnswer, afterLeave, injectedFailures: stats.failed, leftTo: card.present ? 'summary' : 'next question' };
+        result.questions.push(row);
+        log(`  question ${q}: records ${before} -> (write failed) ${afterAnswer} -> ${row.leftTo} ${afterLeave}`);
+        if (card.present) {
+          result.cardRows = card.rows;
+          log(`  card: ${JSON.stringify(card.rows)}`);
+          await tab.evaluate(DISMISS).catch(() => null);
+          result.cardShot = await shotCard(tab, `${name}-01-summary-card`);
+          break;
+        }
+      }
+    } catch (error) {
+      result.error = error.message;
+      log(`  error: ${error.message}`);
+    } finally {
+      await tab?.close();
+    }
+    await popup.close();
+    popup = await openPopup();
+    await sleep(1500);
+    await popup.shot(`${name}-02-popup-records`);
+    await saveJson(`${name}-storage`, await storageDump());
+  } else {
+    // Leaving through an in-app link (no page load) to something else.
+    tab = await openWithQuestion('P');
+    try {
+      if (!tab) throw new Error('no question could be opened');
+      await tab.iso(failRecordWrites(1));
+      const s = await answer(tab);
+      if (!s?.ok) throw new Error(`cannot answer: ${JSON.stringify(s)}`);
+      await sleep(800);
+      const afterAnswer = await count();
+      const stats = await tab.iso(FAIL_STATS);
+      const link = await tab.evaluate(`(() => {
+        window.__samePage = true;
+        const here = location.pathname;
+        const a = Array.from(document.querySelectorAll('a[href]')).find((x) =>
+          x.origin === location.origin && x.pathname !== here && /\\/(v|e|a)\\/[^/]+$/.test(x.pathname));
+        if (!a) return null;
+        a.click();
+        return a.pathname;
+      })()`);
+      // KA may change the route in-app, or load a whole new page: note which.
+      const timeline = [];
+      const clicked = Date.now();
+      while (Date.now() - clicked < 6000) {
+        const at = await tab.evaluate(`({ path: location.pathname, inApp: window.__samePage === true })`, undefined, 2000).catch(() => null);
+        const state = at === null ? 'loading' : `${at.path === link ? 'target' : 'practice'}/${at.inApp ? 'same document' : 'new document'}`;
+        if (timeline.at(-1)?.state !== state) timeline.push({ ms: Date.now() - clicked, state });
+        await sleep(40);
+      }
+      const now = await tab.evaluate(`({ path: location.pathname, inApp: window.__samePage === true })`);
+      result.park = { afterAnswer, afterLeave: await count(), injectedFailures: stats.failed, link, now, timeline };
+      log(`  other page: records (first write failed) ${afterAnswer} -> ${result.park.afterLeave}  ${JSON.stringify(timeline)}`);
+      await tab.evaluate(DISMISS).catch(() => null);
+      await tab.shot(`${name}-03-after-leaving`);
+    } catch (error) {
+      result.parkError = error.message;
+      log(`  other page error: ${error.message}`);
+    } finally {
+      await tab?.close();
+    }
+  }
+
+  // Only cases where the injected failure really hit count.
+  const valid = [
+    ...result.questions.filter((x) => x.injectedFailures >= x.question && x.afterAnswer === x.before),
+    ...(result.park?.injectedFailures === 1 && result.park.link === result.park.now.path
+      ? [{ before: 0, afterLeave: result.park.afterLeave }] : []),
+  ];
+  const lost = valid.filter((x) => x.afterLeave <= x.before).length;
+  result.verdict = valid.length === 0 ? 'INCONCLUSIVE: no valid case'
+    : lost > 0 ? `REPRODUCED: ${lost}/${valid.length} answered questions lost`
+      : `not reproduced: ${valid.length}/${valid.length} stored after a failed write`;
+  log(`  -> ${result.verdict}`);
+}
+
 /* --------------------------------------------------------------- main */
 
 async function main() {
@@ -573,6 +745,8 @@ async function main() {
     if (ONLY.has('E3')) await e3();
     if (ONLY.has('E3C')) await e3(true);
     if (ONLY.has('E4')) await e4();
+    if (ONLY.has('E5')) await e5();
+    if (ONLY.has('E5P')) await e5('park');
   } finally {
     evidence.finishedAt = new Date().toISOString();
     await saveJson('evidence', evidence);

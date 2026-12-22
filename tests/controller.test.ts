@@ -1569,6 +1569,113 @@ describe('closing the page right after answering', () => {
   });
 });
 
+/**
+ * The write made when a question completes can fail (storage briefly
+ * unavailable). Being completed is not the same as being stored: whatever
+ * releases the completed record must first make sure it reached storage, or the
+ * question silently disappears from the history and from the card.
+ */
+describe('a completed question whose first write failed', () => {
+  /** Start practice A and answer question 1 while record writes are failing. */
+  async function answerWithFailingWrite(total: number): Promise<{
+    data: Record<string, unknown>;
+    attempts: () => number;
+  }> {
+    const { data } = installChromeStorage();
+    const local = chrome.storage.local as unknown as {
+      set(items: Record<string, unknown>): Promise<void>;
+    };
+    const realSet = local.set.bind(local);
+    let failing = true;
+    let attempts = 0;
+    local.set = async (items) => {
+      if (Object.keys(items).some((key) => key.startsWith(RECORD_KEY_PREFIX))) {
+        attempts += 1;
+        if (failing) throw new Error('storage write failed');
+      }
+      return realSet(items);
+    };
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    await answerAndReplaceControls(0);
+
+    // The write was tried and failed; from here on storage works again.
+    expect(attempts).toBeGreaterThanOrEqual(1);
+    expect(savedRecords(data)).toHaveLength(0);
+    failing = false;
+    return { data, attempts: () => attempts };
+  }
+
+  it('is written while the question is still on screen, and then left alone', async () => {
+    // [VER] A link on khanacademy.org reloads the page ~200 ms after changing
+    // the route, so a retry made only on leaving often dies with the page.
+    const { data, attempts } = await answerWithFailingWrite(4);
+
+    await advance(1500);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    const settled = attempts();
+    await advance(5000);
+    expect(attempts()).toBe(settled);
+    expect(savedRecords(data)).toHaveLength(1);
+  });
+
+  it('is written when the learner moves on to the next question', async () => {
+    const { data } = await answerWithFailingWrite(4);
+
+    setPage(exerciseDom({ index: 1, total: 4, stem: 'Add. 251+608' }));
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ questionIndex: 0, endReason: 'answered-correct' });
+  });
+
+  it('is written before the summary card is built, so its row has a time', async () => {
+    const { data } = await answerWithFailingWrite(1);
+
+    setPage(summaryDom());
+    await advance(4000);
+
+    expect(savedRecords(data)).toHaveLength(1);
+    expect(summaryRowCount()).toBe(1);
+  });
+
+  it('is written when the learner leaves for another practice', async () => {
+    const { data } = await answerWithFailingWrite(4);
+
+    window.history.pushState({}, '', EXERCISE_B);
+    setPage(startCardDom());
+    await advance(1000);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ exerciseKey: EXERCISE_A, questionIndex: 0 });
+  });
+
+  it('is not written again once stored, even if the history was cleared meanwhile', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    await answerAndReplaceControls(0);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    // "Clear all records" in the popup, before the learner clicks Next.
+    for (const key of Object.keys(data)) if (key.startsWith(RECORD_KEY_PREFIX)) delete data[key];
+    setPage(exerciseDom({ index: 1, total: 4, stem: 'Add. 251+608' }));
+    await advance(2500);
+
+    expect(savedRecords(data)).toHaveLength(0);
+  });
+});
+
 /* ================================================================== *
  * One question is one record (reported bug, measured in a real profile)
  * ================================================================== */
