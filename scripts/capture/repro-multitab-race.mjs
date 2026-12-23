@@ -16,6 +16,8 @@
  *   E4  answer a question, then close the tab -> is the held record written?
  *   E5  the write made on completion fails once -> is the record still stored
  *       after Next and on the summary (E5), or after an in-app page change (E5P)?
+ *   E6  writes keep failing past Next, then storage recovers -> stored?
+ *   E7  reset cannot remove the stored record at first -> removed later?
  *
  * Output: .tmp-caps/multitab-race/<stamp>/ (screenshots, storage dumps, a
  * write log captured inside each content script, and evidence.json).
@@ -23,7 +25,9 @@
  * Records are read through scripts/lib/stored-records.mjs (one `rec:` key each,
  * plus a legacy `records` list if one is left).
  *
- * Usage: pnpm run build && node scripts/capture/repro-multitab-race.mjs [E1,E2,E3,E3C,E4,E5,E5P]
+ * Needs Node 22+ (global WebSocket), or Node 20 with --experimental-websocket.
+ *
+ * Usage: pnpm run build && node scripts/capture/repro-multitab-race.mjs [E1,E2,E3,E3C,E4,E5,E5P,E6,E7]
  */
 
 import { spawn } from 'node:child_process';
@@ -41,7 +45,7 @@ const DIST = path.join(ROOT, 'dist');
 const STAMP = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
 const OUT = path.join(ROOT, '.tmp-caps', 'multitab-race', STAMP);
 const PORT = 10600 + Math.floor(Math.random() * 300);
-const ONLY = new Set((process.argv[2] ?? 'E1,E2,E3,E4,E5,E5P').split(','));
+const ONLY = new Set((process.argv[2] ?? 'E1,E2,E3,E4,E5,E5P,E6,E7').split(','));
 
 // Two URLs of the same "a+b" practice under different paths: the extension
 // derives the practice key from the full path, so these are two practices.
@@ -379,7 +383,12 @@ async function e1(variant, delayMs) {
     await sleep(2500);
     result.popupShot = await popup.shot(`${name}-03-popup-records`);
     const lost = result.expected.A + result.expected.B - result.finalStored.total;
-    result.verdict = lost > 0 ? `REPRODUCED: ${lost} record(s) lost` : 'not reproduced in this run';
+    result.verdict =
+      result.rounds.length === 0
+        ? 'INCONCLUSIVE: no round completed in both tabs'
+        : lost > 0
+          ? `REPRODUCED: ${lost} record(s) lost`
+          : `not reproduced in ${result.rounds.length} round(s)`;
     log(`  -> ${result.verdict}  final=${JSON.stringify(result.finalStored)} expected=${JSON.stringify(result.expected)}`);
   } catch (error) {
     result.error = error.message;
@@ -531,7 +540,13 @@ async function e4() {
     }
   }
   const lost = result.trials.filter((x) => x.written === false).length;
-  result.verdict = lost > 0 ? `REPRODUCED: ${lost}/${result.trials.length} answered questions never stored` : 'not reproduced';
+  const valid = result.trials.filter((x) => !x.error).length;
+  result.verdict =
+    valid === 0
+      ? 'INCONCLUSIVE: no trial completed'
+      : lost > 0
+        ? `REPRODUCED: ${lost}/${valid} answered questions never stored`
+        : `not reproduced: ${valid}/${valid} stored (${result.trials.length - valid} trial(s) did not complete)`;
   log(`  -> ${result.verdict}`);
   await popup.send('Page.reload');
   await sleep(2000);
@@ -708,9 +723,110 @@ async function e5(part) {
   log(`  -> ${result.verdict}`);
 }
 
+/** Make this tab's removals of `rec:` keys fail (or work again). */
+const failRecordRemoves = (on) => `(() => {
+  const area = chrome.storage.local;
+  if (!area.__failRemove) {
+    const f = (area.__failRemove = { on: false, failed: 0 });
+    const remove = area.remove.bind(area);
+    area.remove = async (keys) => {
+      if (f.on && [].concat(keys).some((k) => String(k).startsWith('rec:'))) {
+        f.failed += 1;
+        throw new Error('injected: record removal failed');
+      }
+      return remove(keys);
+    };
+  }
+  area.__failRemove.on = ${on};
+  return area.__failRemove.failed;
+})()`;
+
+/** E6: storage stays broken past leaving the question, then recovers. */
+async function e6() {
+  const name = 'E6-late-recovery';
+  log(`\n[${name}] writes still fail when the learner moves on; storage recovers later`);
+  await resetStorage();
+  const result = {};
+  evidence.experiments[name] = result;
+  const tab = await openWithQuestion('L');
+  try {
+    if (!tab) throw new Error('no question could be opened');
+    await tab.iso(failRecordWrites(1e6));
+    const s = await answer(tab);
+    if (!s?.ok) throw new Error(`cannot answer: ${JSON.stringify(s)}`);
+    result.meta = [(await tab.evaluate(PANEL)).meta];
+    await tab.evaluate(CLICK_NEXT);
+    await sleep(5000);
+    result.meta.push((await tab.evaluate(PANEL)).meta);
+    result.whileFailing = storedRecords(await storageDump()).length;
+    result.injectedFailures = (await tab.iso(FAIL_STATS)).failed;
+    await tab.iso(failRecordWrites(0));
+    await sleep(3000);
+    result.afterRecovery = storedRecords(await storageDump()).length;
+    await tab.shot(`${name}-01-next-question`);
+    log(`  ${result.meta.join(' -> ')}: ${result.injectedFailures} writes failed, records ${result.whileFailing} -> storage recovers ${result.afterRecovery}`);
+    const moved = result.meta[0] !== result.meta[1];
+    result.verdict = !moved || result.whileFailing !== 0 || result.injectedFailures < 1
+      ? 'INCONCLUSIVE: the case was not set up'
+      : result.afterRecovery === 1 ? 'not reproduced: stored once storage recovered' : `REPRODUCED: ${result.afterRecovery} records after recovery`;
+  } catch (error) {
+    result.error = error.message;
+    result.verdict = `INCONCLUSIVE: ${error.message}`;
+  } finally {
+    await tab?.close();
+  }
+  log(`  -> ${result.verdict}`);
+}
+
+/** E7: "Reset this question" cannot remove the stored record at first. */
+async function e7() {
+  const name = 'E7-failed-reset-removal';
+  log(`\n[${name}] reset after answering while removals fail; storage recovers later`);
+  await resetStorage();
+  const result = {};
+  evidence.experiments[name] = result;
+  const tab = await openWithQuestion('R');
+  try {
+    if (!tab) throw new Error('no question could be opened');
+    const s = await answer(tab);
+    if (!s?.ok) throw new Error(`cannot answer: ${JSON.stringify(s)}`);
+    await sleep(500);
+    const starts = async () => storedRecords(await storageDump()).map((r) => r.startedAt);
+    result.answered = await starts();
+    await tab.iso(failRecordRemoves(true));
+    await tab.evaluate(`document.getElementById('khan-academy-timer-host').shadowRoot.querySelector('[data-role="reset"]').click()`);
+    await sleep(2500);
+    result.whileFailing = await starts();
+    result.injectedFailures = await tab.iso(failRecordRemoves(false));
+    await sleep(3000);
+    // Leaving the question finalises the retimed stretch.
+    await tab.evaluate(CLICK_NEXT);
+    await sleep(4500);
+    result.final = await starts();
+    const old = result.answered[0];
+    log(`  answered ${JSON.stringify(result.answered)}; ${result.injectedFailures} removals failed ${JSON.stringify(result.whileFailing)}; final ${JSON.stringify(result.final)}`);
+    result.verdict = result.answered.length !== 1 || result.injectedFailures < 1 || !result.whileFailing.includes(old)
+      ? 'INCONCLUSIVE: the case was not set up'
+      : result.final.includes(old) ? `REPRODUCED: the reset record is still stored (${result.final.length} records)` : `not reproduced: the reset record is gone (${result.final.length} record(s) left)`;
+    await popup.close();
+    popup = await openPopup();
+    await sleep(1200);
+    await popup.shot(`${name}-01-popup-records`);
+  } catch (error) {
+    result.error = error.message;
+    result.verdict = `INCONCLUSIVE: ${error.message}`;
+  } finally {
+    await tab?.close();
+  }
+  log(`  -> ${result.verdict}`);
+}
+
 /* --------------------------------------------------------------- main */
 
 async function main() {
+  if (typeof WebSocket === 'undefined') {
+    throw new Error('this probe needs Node 22+ (or Node 20 with --experimental-websocket)');
+  }
   assertBrowserRunnable();
   await mkdir(OUT, { recursive: true });
   const profile = await mkdtemp(path.join(tmpdir(), 'kat-race-'));
@@ -747,12 +863,17 @@ async function main() {
     if (ONLY.has('E4')) await e4();
     if (ONLY.has('E5')) await e5();
     if (ONLY.has('E5P')) await e5('park');
+    if (ONLY.has('E6')) await e6();
+    if (ONLY.has('E7')) await e7();
   } finally {
     evidence.finishedAt = new Date().toISOString();
-    await saveJson('evidence', evidence);
-    edge.kill('SIGKILL');
-    await sleep(600);
-    await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+    try {
+      await saveJson('evidence', evidence);
+    } finally {
+      edge.kill('SIGKILL');
+      await sleep(600);
+      await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
   log('\nverdicts:');
   for (const [k, v] of Object.entries(evidence.experiments)) log(`  ${k}: ${v.verdict ?? v.error}`);

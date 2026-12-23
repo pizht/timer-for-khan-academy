@@ -221,6 +221,44 @@ function installChromeStorage(): ChromeStub {
   return { data };
 }
 
+/** Make the stubbed storage misbehave, for `rec:` keys only. */
+function interceptRecordStorage(): {
+  failWrites: boolean;
+  failRemoves: boolean;
+  writeDelayMs: number;
+  writes: number;
+  onWritten: () => void;
+} {
+  const control = {
+    failWrites: false,
+    failRemoves: false,
+    writeDelayMs: 0,
+    writes: 0,
+    onWritten: () => undefined as void,
+  };
+  const local = chrome.storage.local as unknown as {
+    set(items: Record<string, unknown>): Promise<void>;
+    remove(keys: string | string[]): Promise<void>;
+  };
+  const isRecordKey = (key: string): boolean => key.startsWith(RECORD_KEY_PREFIX);
+  const set = local.set.bind(local);
+  const remove = local.remove.bind(local);
+  local.set = async (items) => {
+    if (!Object.keys(items).some(isRecordKey)) return set(items);
+    control.writes += 1;
+    if (control.failWrites) throw new Error('storage write failed');
+    if (control.writeDelayMs > 0) await new Promise((r) => setTimeout(r, control.writeDelayMs));
+    await set(items);
+    control.onWritten();
+  };
+  local.remove = async (keys) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    if (control.failRemoves && list.some(isRecordKey)) throw new Error('storage remove failed');
+    return remove(keys);
+  };
+  return control;
+}
+
 /** Let wall-clock time pass, flushing the microtasks timers/mutations produce. */
 async function advance(ms: number): Promise<void> {
   await vi.advanceTimersByTimeAsync(ms);
@@ -1655,6 +1693,83 @@ describe('a completed question whose first write failed', () => {
     const records = savedRecords(data);
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ exerciseKey: EXERCISE_A, questionIndex: 0 });
+  });
+
+  it('is still written after the question was left, once storage recovers', async () => {
+    const { data } = installChromeStorage();
+    const storage = interceptRecordStorage();
+    storage.failWrites = true;
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    await answerAndReplaceControls(0);
+
+    // Both the write on completion and the one on leaving fail.
+    setPage(exerciseDom({ index: 1, total: 4, stem: 'Add. 251+608' }));
+    await advance(2500);
+    expect(savedRecords(data)).toHaveLength(0);
+
+    storage.failWrites = false;
+    await advance(1500);
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ questionIndex: 0, endReason: 'answered-correct' });
+  });
+
+  it('retries taking a record back when a reset could not remove it', async () => {
+    // Otherwise the old stretch stays next to the retimed one and the summary
+    // adds both durations together.
+    const { data } = installChromeStorage();
+    const storage = interceptRecordStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    answerCorrectly(0);
+    await advance(500);
+    const first = savedRecords(data);
+    expect(first).toHaveLength(1);
+
+    storage.failRemoves = true;
+    clickOverlay('reset');
+    await advance(500);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    storage.failRemoves = false;
+    await advance(2000);
+    replaceCheckWithAdvance();
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(Number(records[0]?.['startedAt'])).toBeGreaterThan(Number(first[0]?.['startedAt']));
+  });
+
+  it('is not queued a second time while its first write is still under way', async () => {
+    const { data } = installChromeStorage();
+    const storage = interceptRecordStorage();
+    storage.writeDelayMs = 2500;
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    answerCorrectly(0);
+
+    // The write lands, and the learner clears the history the moment it does.
+    storage.onWritten = () => {
+      for (const key of Object.keys(data)) if (key.startsWith(RECORD_KEY_PREFIX)) delete data[key];
+    };
+    await advance(8000);
+
+    expect(storage.writes).toBe(1);
+    expect(savedRecords(data)).toHaveLength(0);
   });
 
   it('is not written again once stored, even if the history was cleared meanwhile', async () => {
