@@ -221,6 +221,44 @@ function installChromeStorage(): ChromeStub {
   return { data };
 }
 
+/** Make the stubbed storage misbehave, for `rec:` keys only. */
+function interceptRecordStorage(): {
+  failWrites: boolean;
+  failRemoves: boolean;
+  writeDelayMs: number;
+  writes: number;
+  onWritten: () => void;
+} {
+  const control = {
+    failWrites: false,
+    failRemoves: false,
+    writeDelayMs: 0,
+    writes: 0,
+    onWritten: () => undefined as void,
+  };
+  const local = chrome.storage.local as unknown as {
+    set(items: Record<string, unknown>): Promise<void>;
+    remove(keys: string | string[]): Promise<void>;
+  };
+  const isRecordKey = (key: string): boolean => key.startsWith(RECORD_KEY_PREFIX);
+  const set = local.set.bind(local);
+  const remove = local.remove.bind(local);
+  local.set = async (items) => {
+    if (!Object.keys(items).some(isRecordKey)) return set(items);
+    control.writes += 1;
+    if (control.failWrites) throw new Error('storage write failed');
+    if (control.writeDelayMs > 0) await new Promise((r) => setTimeout(r, control.writeDelayMs));
+    await set(items);
+    control.onWritten();
+  };
+  local.remove = async (keys) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    if (control.failRemoves && list.some(isRecordKey)) throw new Error('storage remove failed');
+    return remove(keys);
+  };
+  return control;
+}
+
 /** Let wall-clock time pass, flushing the microtasks timers/mutations produce. */
 async function advance(ms: number): Promise<void> {
   await vi.advanceTimersByTimeAsync(ms);
@@ -496,7 +534,7 @@ describe('leaving a practice for another one', () => {
     await advance(3000);
 
     // The learner submits and the page grades the answer correct; the record is
-    // held back until the question actually changes.
+    // written right away (see "closing the page right after answering").
     document
       .querySelector('[data-testid="exercise-check-answer"]')
       ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -505,7 +543,7 @@ describe('leaving a practice for another one', () => {
       ?.setAttribute('data-testid', 'exercise-progress-0-correct-current');
     await advance(3000);
 
-    expect(savedRecords(data)).toHaveLength(0);
+    expect(savedRecords(data)).toHaveLength(1);
 
     // Instead of advancing, the learner leaves for practice B.
     window.history.pushState({}, '', EXERCISE_B);
@@ -1412,10 +1450,15 @@ describe('the panel appears only over a question being solved', () => {
  * The learner answers a question and closes the tab (or reloads, or walks to
  * another page) before the next question renders.
  *
- * The record for a finished question is deliberately held back until the
- * question actually changes, so the end-of-exercise card can include it. If the
- * learner leaves first, nothing else will ever finalise it - so the unload hook
- * has to write it, exactly as it already writes the resumable session.
+ * REGRESSION (measured in real Edge with `scripts/capture/repro-multitab-race.mjs`
+ * E4): the record used to be held back until the question changed, and only the
+ * unload hook wrote it when the learner left first. In a real browser that write
+ * never landed - it reads the list before writing it, and the page is torn down
+ * before the read comes back - so the answer was lost every time. This in-memory
+ * storage answers instantly, which is why the old version of this test passed.
+ *
+ * The record is therefore written the moment the question is completed, with
+ * no unload hook involved at all.
  */
 describe('closing the page right after answering', () => {
   it('still stores the answer, with its time and no spurious pause', async () => {
@@ -1427,10 +1470,11 @@ describe('closing the page right after answering', () => {
     await controller.init();
     await advance(5000);
 
-    // Answer it correctly: the clock stops and the record is held.
+    // Answer it correctly: the clock stops and the record is written at once -
+    // before any unload hook has run.
     answerCorrectly(0);
     await advance(1000);
-    expect(savedRecords(data)).toHaveLength(0);
+    expect(savedRecords(data)).toHaveLength(1);
     expect(savedSession(data, EXERCISE_A)['phase']).toBe('finished');
 
     // The learner closes the tab instead of advancing.
@@ -1450,6 +1494,300 @@ describe('closing the page right after answering', () => {
     // never timed, so there is no "Paused 0:01" on the first question.
     expect(records[0]?.['pausedMs']).toBe(0);
     expect(Number(records[0]?.['durationMs'])).toBeGreaterThanOrEqual(4000);
+
+    // Leaving the page does not write it a second time.
+    expect(savedRecords(data)).toHaveLength(1);
+  });
+
+  it('stores the answer without any unload event at all', async () => {
+    // A real tab can be torn down before an unload hook's write completes, so
+    // the record must already be in storage with no pagehide / visibilitychange.
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    answerCorrectly(0);
+    await advance(100);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      exerciseKey: EXERCISE_A,
+      questionIndex: 0,
+      endReason: 'answered-correct',
+    });
+  });
+
+  it('takes the record back when the learner resets the answered question, and keeps only the retimed one', async () => {
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    answerCorrectly(0);
+    await advance(500);
+    const first = savedRecords(data);
+    expect(first).toHaveLength(1);
+
+    // "Reset this question" puts it back under timing: its record goes away.
+    clickOverlay('reset');
+    await advance(500);
+    expect(savedRecords(data)).toHaveLength(0);
+
+    // Timed again and finished (Check replaced by the advance control).
+    await advance(2000);
+    replaceCheckWithAdvance();
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(Number(records[0]?.['startedAt'])).toBeGreaterThan(Number(first[0]?.['startedAt']));
+  });
+
+  it('still takes the record back on a reset after the learner switched tabs and came back', async () => {
+    // A tab switch used to release the completed record (it was "written out"
+    // by the unload hook), so a later reset no longer knew it had to take the
+    // stored copy back, and the retimed answer then sat next to it: two rows
+    // for one question.
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    answerCorrectly(0);
+    await advance(500);
+    const first = savedRecords(data);
+    expect(first).toHaveLength(1);
+
+    leaveThePage();
+    await advance(2000);
+
+    clickOverlay('reset');
+    await advance(2000);
+    replaceCheckWithAdvance();
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(Number(records[0]?.['startedAt'])).toBeGreaterThan(Number(first[0]?.['startedAt']));
+  });
+
+  it('does not store a second copy when the question then changes or the summary appears', async () => {
+    const { data } = installChromeStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 2 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+
+    await answerAndReplaceControls(0);
+    expect(savedRecords(data)).toHaveLength(1);
+    setPage(exerciseDom({ index: 1, total: 2, stem: 'Add. 251+608' }));
+    await advance(2500);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    await answerAndReplaceControls(1);
+    expect(savedRecords(data)).toHaveLength(2);
+    setPage(summaryDom());
+    await advance(4000);
+
+    const records = savedRecords(data);
+    expect(records.map((record) => record['questionIndex'])).toEqual([0, 1]);
+  });
+});
+
+/**
+ * The write made when a question completes can fail (storage briefly
+ * unavailable). Being completed is not the same as being stored: whatever
+ * releases the completed record must first make sure it reached storage, or the
+ * question silently disappears from the history and from the card.
+ */
+describe('a completed question whose first write failed', () => {
+  /** Start practice A and answer question 1 while record writes are failing. */
+  async function answerWithFailingWrite(total: number): Promise<{
+    data: Record<string, unknown>;
+    attempts: () => number;
+  }> {
+    const { data } = installChromeStorage();
+    const local = chrome.storage.local as unknown as {
+      set(items: Record<string, unknown>): Promise<void>;
+    };
+    const realSet = local.set.bind(local);
+    let failing = true;
+    let attempts = 0;
+    local.set = async (items) => {
+      if (Object.keys(items).some((key) => key.startsWith(RECORD_KEY_PREFIX))) {
+        attempts += 1;
+        if (failing) throw new Error('storage write failed');
+      }
+      return realSet(items);
+    };
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    await answerAndReplaceControls(0);
+
+    // The write was tried and failed; from here on storage works again.
+    expect(attempts).toBeGreaterThanOrEqual(1);
+    expect(savedRecords(data)).toHaveLength(0);
+    failing = false;
+    return { data, attempts: () => attempts };
+  }
+
+  it('is written while the question is still on screen, and then left alone', async () => {
+    // [VER] A link on khanacademy.org reloads the page ~200 ms after changing
+    // the route, so a retry made only on leaving often dies with the page.
+    const { data, attempts } = await answerWithFailingWrite(4);
+
+    await advance(1500);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    const settled = attempts();
+    await advance(5000);
+    expect(attempts()).toBe(settled);
+    expect(savedRecords(data)).toHaveLength(1);
+  });
+
+  it('is written when the learner moves on to the next question', async () => {
+    const { data } = await answerWithFailingWrite(4);
+
+    setPage(exerciseDom({ index: 1, total: 4, stem: 'Add. 251+608' }));
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ questionIndex: 0, endReason: 'answered-correct' });
+  });
+
+  it('is written before the summary card is built, so its row has a time', async () => {
+    const { data } = await answerWithFailingWrite(1);
+
+    setPage(summaryDom());
+    await advance(4000);
+
+    expect(savedRecords(data)).toHaveLength(1);
+    expect(summaryRowCount()).toBe(1);
+  });
+
+  it('is written when the learner leaves for another practice', async () => {
+    const { data } = await answerWithFailingWrite(4);
+
+    window.history.pushState({}, '', EXERCISE_B);
+    setPage(startCardDom());
+    await advance(1000);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ exerciseKey: EXERCISE_A, questionIndex: 0 });
+  });
+
+  it('is still written after the question was left, once storage recovers', async () => {
+    const { data } = installChromeStorage();
+    const storage = interceptRecordStorage();
+    storage.failWrites = true;
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    await answerAndReplaceControls(0);
+
+    // Both the write on completion and the one on leaving fail.
+    setPage(exerciseDom({ index: 1, total: 4, stem: 'Add. 251+608' }));
+    await advance(2500);
+    expect(savedRecords(data)).toHaveLength(0);
+
+    storage.failWrites = false;
+    await advance(1500);
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ questionIndex: 0, endReason: 'answered-correct' });
+  });
+
+  it('retries taking a record back when a reset could not remove it', async () => {
+    // Otherwise the old stretch stays next to the retimed one and the summary
+    // adds both durations together.
+    const { data } = installChromeStorage();
+    const storage = interceptRecordStorage();
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    answerCorrectly(0);
+    await advance(500);
+    const first = savedRecords(data);
+    expect(first).toHaveLength(1);
+
+    storage.failRemoves = true;
+    clickOverlay('reset');
+    await advance(500);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    storage.failRemoves = false;
+    await advance(2000);
+    replaceCheckWithAdvance();
+    await advance(2500);
+
+    const records = savedRecords(data);
+    expect(records).toHaveLength(1);
+    expect(Number(records[0]?.['startedAt'])).toBeGreaterThan(Number(first[0]?.['startedAt']));
+  });
+
+  it('is not queued a second time while its first write is still under way', async () => {
+    const { data } = installChromeStorage();
+    const storage = interceptRecordStorage();
+    storage.writeDelayMs = 2500;
+
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    answerCorrectly(0);
+
+    // The write lands, and the learner clears the history the moment it does.
+    storage.onWritten = () => {
+      for (const key of Object.keys(data)) if (key.startsWith(RECORD_KEY_PREFIX)) delete data[key];
+    };
+    await advance(8000);
+
+    expect(storage.writes).toBe(1);
+    expect(savedRecords(data)).toHaveLength(0);
+  });
+
+  it('is not written again once stored, even if the history was cleared meanwhile', async () => {
+    const { data } = installChromeStorage();
+    window.history.pushState({}, '', EXERCISE_A);
+    setPage(exerciseDom({ index: 0, total: 4 }));
+    controller = new ContentController();
+    await controller.init();
+    await advance(3000);
+    await answerAndReplaceControls(0);
+    expect(savedRecords(data)).toHaveLength(1);
+
+    // "Clear all records" in the popup, before the learner clicks Next.
+    for (const key of Object.keys(data)) if (key.startsWith(RECORD_KEY_PREFIX)) delete data[key];
+    setPage(exerciseDom({ index: 1, total: 4, stem: 'Add. 251+608' }));
+    await advance(2500);
+
+    expect(savedRecords(data)).toHaveLength(0);
   });
 });
 
